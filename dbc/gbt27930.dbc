@@ -1,4 +1,4 @@
-VERSION "gbt27930-test-1.0"
+VERSION "gbt27930-2015-1.1"
 
 NS_ :
 	CM_
@@ -25,7 +25,7 @@ BO_ 2550264918 CRM: 8 SECC
 
 BO_ 2550552308 BCP: 13 EVCC
  SG_ max_cell_voltage_v : 0|16@1+ (0.01,0) [0|65535] "V" EVCC
- SG_ max_charge_current_a : 16|16@1+ (0.1,-400) [0|65535] "A" EVCC
+ SG_ max_charge_current_a : 16|16@1- (0.1,-400) [0|65535] "A" EVCC
  SG_ max_energy_kwh : 32|16@1+ (0.1,0) [0|65535] "kWh" EVCC
  SG_ max_total_voltage_v : 48|16@1+ (0.1,0) [0|65535] "V" EVCC
  SG_ max_temperature_c : 64|8@1+ (1,-50) [0|255] "C" EVCC
@@ -38,11 +38,19 @@ BO_ 2550723670 CML: 8 SECC
  SG_ max_current_a : 32|16@1+ (0.1,-400) [0|65535] "A" SECC
  SG_ min_current_a : 48|16@1+ (0.1,-400) [0|65535] "A" SECC
 
-BO_ 2550748916 BRO: 1 EVCC
+BO_ 2416531188 BRO: 1 EVCC
  SG_ ready : 0|8@1+ (1,0) [0|255] "" EVCC
 
-BO_ 2550854742 CRO: 1 SECC
+BO_ 2416637014 CRO: 1 SECC
  SG_ ready : 0|8@1+ (1,0) [0|255] "" SECC
+BO_ 2550658134 CTS: 7 SECC
+ SG_ seconds : 0|8@1+ (1,0) [0|255] "" SECC
+ SG_ minutes : 8|8@1+ (1,0) [0|255] "" SECC
+ SG_ hours : 16|8@1+ (1,0) [0|255] "" SECC
+ SG_ days : 24|8@1+ (1,0) [0|255] "" SECC
+ SG_ months : 32|8@1+ (1,0) [0|255] "" SECC
+ SG_ years : 40|8@1+ (1,0) [0|255] "" SECC
+ SG_ centuries : 48|8@1+ (1,0) [0|255] "" SECC
 
 BO_ 2551207668 BCL: 5 EVCC
  SG_ voltage_demand_v : 0|16@1+ (0.1,0) [0|65535] "V" EVCC
@@ -100,18 +108,21 @@ BO_ 2552230998 CEM: 4 SECC
 
 BO_ 2550290164 BRM: 49 EVCC
  SG_ bms_protocol_ver : 0|8@1+ (1,0) [0|255] "" EVCC
- SG_ battery_type : 8|8@1+ (1,0) [0|255] "" EVCC
- SG_ rated_capacity_ah : 16|32@1+ (0.1,0) [0|4294967295] "Ah" EVCC
+ SG_ bms_version : 8|16@1+ (1,0) [0|65535] "" EVCC
+ SG_ battery_type : 24|8@1+ (1,0) [0|255] "" EVCC
+ SG_ rated_capacity_ah : 32|16@1+ (0.1,0) [0|65535] "Ah" EVCC
  SG_ rated_voltage_v : 48|16@1+ (0.1,0) [0|65535] "V" EVCC
- SG_ rated_energy_kwh : 64|32@1+ (0.1,0) [0|4294967295] "kWh" EVCC
- SG_ charge_count : 184|24@1+ (1,0) [0|16777215] "" EVCC
+ SG_ battery_pack_no : 96|32@1+ (1,0) [0|4294967295] "" EVCC
+ SG_ charge_count : 152|24@1+ (1,0) [0|16777215] "" EVCC
+ SG_ property : 176|8@1+ (1,0) [0|1] "" EVCC
 
 BO_ 2551273204 BCS: 9 EVCC
  SG_ avg_voltage_v : 0|16@1+ (0.1,0) [0|65535] "V" EVCC
- SG_ max_cell_voltage_v : 16|12@1+ (0.001,0) [0|4095] "V" EVCC
- SG_ max_cell_voltage_no : 28|4@1+ (1,0) [0|15] "" EVCC
- SG_ current_a : 32|16@1+ (0.1,-400) [0|65535] "A" EVCC
- SG_ soc : 48|16@1+ (0.1,0) [0|65535] "%" EVCC
+ SG_ current_a : 16|16@1+ (0.1,-400) [0|65535] "A" EVCC
+ SG_ max_cell_voltage_v : 32|12@1+ (0.01,0) [0|4095] "V" EVCC
+ SG_ max_cell_voltage_no : 44|4@1+ (1,0) [0|15] "" EVCC
+ SG_ soc : 48|8@1+ (1,0) [0|100] "%" EVCC
+ SG_ remaining_time_min : 56|16@1+ (1,0) [0|65535] "min" EVCC
 
 BO_ 2565603414 TP_CM_SECC: 7 SECC
  SG_ control : 0|8@1+ (1,0) [0|255] "" SECC
@@ -131,5 +142,8 @@ BO_ 2565538036 TP_DT_EVCC: 8 EVCC
 
 VAL_ 0 charge_mode 1 "恒压CV" 2 "恒流CC";
 CM_ BO_ CHM "充电机握手报文 (GB/T 27930-2015 §11.1.1)";
+CM_ BO_ BCP "车辆充电参数(多帧 13B):最高允许充电电流按有符号解(实测标定 2026-12)";
+CM_ BO_ BCS "动力蓄电池充电总状态(多帧 9B):电压/电流/最高单体电压及组号/SOC/剩余时间";
+CM_ BO_ BRM "BMS 辨识报文(多帧 49B):厂商名与 VIN 为 ASCII 字符串,未定义为数值信号";
 CM_ BO_ BCL "BMS 充电需求 (§11.3.1, 周期 50ms)";
 CM_ BO_ BSM "动力蓄电池状态信息 (§11.3.4, 周期 250ms)";

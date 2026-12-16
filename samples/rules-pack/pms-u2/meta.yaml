@@ -1,0 +1,4 @@
+vendor: zlg
+model: pms-u2-pws1-135
+version: "2.0"
+contributor: PMS-U2 逆向分析（2026-12-12）；T1–T9 实施后升级 v2（anchors/pairs/heartbeat）

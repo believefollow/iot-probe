@@ -25,7 +25,7 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # iot-probe/
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 CANLIB_SRC = Path("D:/dev/tools/canlib")       # 硬件库原料库(开发机路径)
 
 # 运行时 DLL(两个版本都带;位数按目录区分)
@@ -89,10 +89,11 @@ README_TXT = """# IoTProbe v{version}({arch})发布包 —— {variant_title}
 - IXXAT / 来可:DLL 与资料在 canlib/(全带版),适配器待接入(见 canlib/README.md)
 - 以上均默认**只听模式**;发送面板默认锁定,显式解锁后才可发帧(FR-10.4);PEAK/Kvaser/GCAN 未经真机验证,遇到问题先看状态栏与 stderr
 
-## 已知边界(v0.1 诚实声明)
-- 大文件字段树预算 30 万帧;超限通道详情页点击时才解码
-- 无时间戳日志时间轴不可用(界面会提示)
+## 已知边界(v0.2 诚实声明)
+- 大文件字段树预算 5 万帧;超限帧详情页点击时按需解码(帧表/曲线/事件不受影响)
+- 无时间戳日志:默认时间轴不可用并提示;挂载含 anchors 的规则包(如 pms-u2)可按锚点帧时钟拟合合成时间轴(界面标 "syn")
 - Modbus RTU 定界依赖 CRC/方向/记录边界;TCP 重组假设无乱序洪泛
+- CAN 规则 `for`/`timeout`/heartbeat 单位为 ms/s;同 ID 多 DLC 已分开解码与配对(PMS-U2 场景)
 - 完整说明见 `IoTProbe使用指南.txt`
 """
 

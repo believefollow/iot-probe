@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "iotprobe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "iotprobe-aimcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iotprobe-core",
  "rmcp",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "iotprobe-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "jsonschema",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "iotprobe-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iotprobe-core",
  "serde",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "vci-bridge"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "version_check"

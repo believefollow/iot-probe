@@ -35,13 +35,13 @@ fn main() {
                     eprintln!("提示: DBC 非 UTF-8(按 {enc} 解码): {}", args[i]);
                 }
                 let parsed = dbc::parse(&text);
-                cfg.dbc = Some(match cfg.dbc.take() {
-                    Some(mut acc) => {
-                        acc.merge(parsed);
-                        acc
-                    }
-                    None => parsed,
-                });
+                let label = std::path::Path::new(&args[i]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| args[i].clone());
+                let mut acc = cfg.dbc.take().unwrap_or_default();
+                let skipped = acc.merge(parsed, &label);
+                if !skipped.is_empty() {
+                    eprintln!("提示: DBC {} 与先前启用冲突 {} 条(先选优先)", args[i], skipped.len());
+                }
+                cfg.dbc = Some(acc);
             }
             "--map" => {
                 i += 1;
@@ -219,7 +219,35 @@ fn main() {
     for s in &ds.signals {
         println!("  {} [{}] {}点 最新={}", s.key, s.unit, s.pts.len(), s.pts.last().map(|p| p.1).unwrap_or(0.0));
     }
-    println!("\n-- 事件(前 20) --");
+    // 多帧重组报文(J1939 TP):与 GUI 底部「多帧」视图同源
+    if !ds.tp_msgs.is_empty() {
+        println!("\n-- 多帧重组报文({} 条) --", ds.tp_msgs.len());
+        let mut by_pgn: Vec<(u32, usize, usize, usize)> = vec![];
+        for m in &ds.tp_msgs {
+            match by_pgn.iter_mut().find(|e| e.0 == m.pgn) {
+                Some(e) => e.1 += 1,
+                None => by_pgn.push((m.pgn, 1, m.total, m.n_sig)),
+            }
+        }
+        for (pgn, n, total, n_sig) in &by_pgn {
+            println!("  PGN {pgn:#06X}: {n} 条 × {total}B,DBC 信号 {n_sig} 个");
+        }
+        for m in ds.tp_msgs.iter().take(3) {
+            println!(
+                "  #{frame} t={:.3}s {name} PGN {:#06X} {}B/{}片 载荷 {}",
+                m.t_ns as f64 / 1e9,
+                m.pgn,
+                m.total,
+                m.nfrag,
+                m.payload.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+                frame = m.frame,
+                name = m.name,
+            );
+            for (n, v, u) in m.sigs.iter().take(12) {
+                println!("      {n} = {v}{u}");
+            }
+        }
+    }
     for e in ds.events.iter().take(20) {
         println!("  {:?} t={:.3}s {}", e.kind, e.t_ns as f64 / 1e9, e.detail);
     }

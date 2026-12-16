@@ -99,37 +99,34 @@ pub fn draw(
     // ---- 视口内的 y 范围 ----
     let (t0, t1) = (state.t0, state.t1);
     // 每系列的独立量程(归一化模式用;每帧重算代价 O(视口内点数),与曲线抽稀同量级)
+    // T10:每系列视口索引区间(二分),量程/曲线/选帧都只扫视口内点,不再每帧全量扫描
+    let ranges: Vec<(usize, usize)> = series.iter().map(|ps| view_range(&ps.series.pts, t0, t1)).collect();
     let per_range: Vec<(f64, f64)> = series
         .iter()
-        .map(|ps| {
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &(t, v, _) in &ps.series.pts {
-                let ts = t as f64 / 1e9;
-                if ts >= t0 && ts <= t1 {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
+        .zip(&ranges)
+        .map(|(ps, &(li, hi))| {
+            let (mut lo, mut hi_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &(_, v, _) in &ps.series.pts[li..hi] {
+                lo = lo.min(v);
+                hi_v = hi_v.max(v);
             }
             if !lo.is_finite() {
                 lo = 0.0;
-                hi = 1.0;
+                hi_v = 1.0;
             }
-            if (hi - lo).abs() < 1e-12 {
-                hi = lo + 1.0;
+            if (hi_v - lo).abs() < 1e-12 {
+                hi_v = lo + 1.0;
             }
-            let pad = (hi - lo) * 0.08;
-            (lo - pad, hi + pad)
+            let pad = (hi_v - lo) * 0.08;
+            (lo - pad, hi_v + pad)
         })
         .collect();
     let mut y_min = f64::INFINITY;
     let mut y_max = f64::NEG_INFINITY;
-    for ps in series {
-        for &(t, v, _) in &ps.series.pts {
-            let ts = t as f64 / 1e9;
-            if ts >= t0 && ts <= t1 {
-                y_min = y_min.min(v);
-                y_max = y_max.max(v);
-            }
+    for (ps, &(li, hi)) in series.iter().zip(&ranges) {
+        for &(_, v, _) in &ps.series.pts[li..hi] {
+            y_min = y_min.min(v);
+            y_max = y_max.max(v);
         }
     }
     if !y_min.is_finite() {
@@ -223,39 +220,59 @@ pub fn draw(
         }
     }
 
-    // ---- 曲线(像素列 min/max 抽稀) ----
+    // ---- 曲线(视口切片 + 像素列 min/max 抽稀;CAN 稀疏信号阶梯线 + 大间隔断线) ----
     for (si, ps) in series.iter().enumerate() {
-        let mut pts: Vec<Pos2> = Vec::new();
+        let (li, hi) = ranges[si];
+        let slice = &ps.series.pts[li..hi];
+        let in_view = slice.len();
         let w = plot.width().max(2.0) as usize;
-        // 按像素列分桶
-        let mut buckets: Vec<(f64, f64, u64, u64)> = vec![(f64::INFINITY, f64::NEG_INFINITY, u64::MAX, 0); w + 1];
-        let mut in_view = 0usize;
-        for &(t, v, _fi) in &ps.series.pts {
-            let ts = t as f64 / 1e9;
-            if ts < t0 || ts > t1 {
-                continue;
-            }
-            in_view += 1;
-            let col = (((ts - t0) / (t1 - t0)) * w as f64) as usize;
-            let b = &mut buckets[col.min(w)];
-            if v < b.0 {
-                b.0 = v;
-                b.2 = t;
-            }
-            if v > b.1 {
-                b.1 = v;
-                b.3 = t;
-            }
-        }
+        let is_can = ps.series.key.starts_with("CAN ");
         if in_view <= w * 2 {
-            // 数据少:直接画所有点
-            for &(t, v, _) in &ps.series.pts {
+            // T10:数据少(稀疏 mux 信号)→ CAN 默认阶梯线;相邻间隔 > 中位×5 断线,不连成斜坡
+            let med = median_dt(slice);
+            let gap_thresh = med.saturating_mul(5);
+            let mut segs: Vec<Vec<Pos2>> = vec![];
+            let mut seg: Vec<Pos2> = vec![];
+            let mut prev: Option<(u64, f64)> = None;
+            for &(t, v, _) in slice {
                 let ts = t as f64 / 1e9;
-                if ts >= t0 && ts <= t1 {
-                    pts.push(Pos2::new(t_to_x(ts) as f32, v_to_y(v, si)));
+                let x = t_to_x(ts) as f32;
+                let y = v_to_y(v, si);
+                if let Some((tp, vp)) = prev {
+                    if gap_thresh > 0 && t.saturating_sub(tp) > gap_thresh {
+                        if seg.len() >= 2 {
+                            segs.push(std::mem::take(&mut seg));
+                        } else {
+                            seg.clear();
+                        }
+                    } else if is_can && !seg.is_empty() {
+                        // 阶梯:先水平保持上一值到当前 x,再垂直跳变
+                        seg.push(Pos2::new(x, v_to_y(vp, si)));
+                    }
                 }
+                seg.push(Pos2::new(x, y));
+                prev = Some((t, v));
+            }
+            if seg.len() >= 2 {
+                segs.push(seg);
+            }
+            if in_view == 1 {
+                painter.circle_filled(Pos2::new(t_to_x(slice[0].0 as f64 / 1e9) as f32, v_to_y(slice[0].1, si)), 2.0, ps.color);
+            }
+            for s in segs {
+                painter.add(Shape::line(s, Stroke::new(1.4_f32, ps.color)));
             }
         } else {
+            // 数据多:按像素列 min/max 抽稀(只扫视口切片)
+            let mut buckets: Vec<(f64, f64)> = vec![(f64::INFINITY, f64::NEG_INFINITY); w + 1];
+            for &(t, v, _fi) in slice {
+                let ts = t as f64 / 1e9;
+                let col = (((ts - t0) / (t1 - t0)) * w as f64) as usize;
+                let b = &mut buckets[col.min(w)];
+                b.0 = b.0.min(v);
+                b.1 = b.1.max(v);
+            }
+            let mut pts: Vec<Pos2> = Vec::new();
             for (col, b) in buckets.iter().enumerate() {
                 if b.0.is_finite() {
                     let x = plot.left() + col as f32;
@@ -265,13 +282,10 @@ pub fn draw(
                     }
                 }
             }
+            if pts.len() >= 2 {
+                painter.add(Shape::line(pts, Stroke::new(1.4_f32, ps.color)));
+            }
         }
-        if pts.len() >= 2 {
-            painter.add(Shape::line(pts, Stroke::new(1.4_f32, ps.color)));
-        } else if pts.len() == 1 {
-            painter.circle_filled(pts[0], 2.0, ps.color);
-        }
-        let _ = &ps.color;
     }
 
     // ---- 事件泳道 ----
@@ -493,12 +507,9 @@ pub fn draw(
                 state.cursor_a = Some(ht);
             }
             let mut best: Option<(f64, u32)> = None;
-            for ps in series {
-                for &(t, _, fi) in &ps.series.pts {
+            for (ps, &(li, hi)) in series.iter().zip(&ranges) {
+                for &(t, _, fi) in &ps.series.pts[li..hi] {
                     let ts = t as f64 / 1e9;
-                    if ts < t0 || ts > t1 {
-                        continue;
-                    }
                     let px = (t_to_x(ts) - p.x).abs() as f64;
                     if px < 8.0 && best.map(|(d, _)| px < d).unwrap_or(true) {
                         best = Some((px, fi));
@@ -511,6 +522,26 @@ pub fn draw(
         }
     }
     out
+}
+
+/// T10:视口索引区间 [lo, hi) —— pts 按 t_ns 升序,二分定位,避免每帧全量扫描。
+fn view_range(pts: &[(u64, f64, u32)], t0: f64, t1: f64) -> (usize, usize) {
+    let lo = pts.partition_point(|p| (p.0 as f64 / 1e9) < t0);
+    let hi = pts.partition_point(|p| (p.0 as f64 / 1e9) <= t1);
+    (lo, hi)
+}
+
+/// T10:序列采样间隔中位数(断线阈值基准);稀疏序列点数少,计算廉价。
+fn median_dt(pts: &[(u64, f64, u32)]) -> u64 {
+    if pts.len() < 2 {
+        return 0;
+    }
+    let mut dts: Vec<u64> = pts.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).filter(|&d| d > 0).collect();
+    if dts.is_empty() {
+        return 0;
+    }
+    dts.sort_unstable();
+    dts[dts.len() / 2]
 }
 
 /// 二分查找 t 附近(±半采样周期)的值

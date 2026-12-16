@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 时间戳来源等级(ADR-5):sw=L0 收包时刻, hw=L1 硬件时戳, mcu=L2 板载共时基, wall=墙钟无精度保证
+/// 时间戳来源等级(ADR-5):sw=L0 收包时刻, hw=L1 硬件时戳, mcu=L2 板载共时基, wall=墙钟无精度保证,
+/// syn=T7 无时间戳日志由锚点拟合合成(精度最低,如实标注)
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TsSrc {
     #[default]
@@ -11,6 +12,7 @@ pub enum TsSrc {
     Hw,
     Mcu,
     Wall,
+    Synth,
 }
 
 impl TsSrc {
@@ -20,6 +22,7 @@ impl TsSrc {
             TsSrc::Hw => "hw",
             TsSrc::Mcu => "mcu",
             TsSrc::Wall => "wall",
+            TsSrc::Synth => "syn",
         }
     }
     pub fn level(&self) -> &'static str {
@@ -28,15 +31,17 @@ impl TsSrc {
             TsSrc::Hw => "L1",
             TsSrc::Mcu => "L2",
             TsSrc::Wall => "-",
+            TsSrc::Synth => "-",
         }
     }
-    /// 精度排名(用于取通道内最差时基):mcu > hw > sw > wall
+    /// 精度排名(用于取通道内最差时基):mcu > hw > sw > wall > syn
     pub fn rank(&self) -> i8 {
         match self {
             TsSrc::Mcu => 3,
             TsSrc::Hw => 2,
             TsSrc::Sw => 1,
             TsSrc::Wall => 0,
+            TsSrc::Synth => -1,
         }
     }
     pub fn from_rank(r: i8) -> TsSrc {
@@ -44,6 +49,7 @@ impl TsSrc {
             3 => TsSrc::Mcu,
             2 => TsSrc::Hw,
             1 => TsSrc::Sw,
+            -1 => TsSrc::Synth,
             _ => TsSrc::Wall,
         }
     }
@@ -210,6 +216,14 @@ impl Strings {
     pub fn len(&self) -> usize {
         self.list.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+    /// T10:清空复用(懒帧 scratch 表逐帧重置,避免重复分配)
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.list.clear();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +290,10 @@ pub struct Decoded {
     pub proto: Proto,
     pub ok: bool,
     pub root: Vec<Field>,
+    /// T10:字段名/单位所用的字符串表。None = 用数据集的 ds.strings(分析时存储的树);
+    /// Some = 自包含(按需解码 decode_one 产出,不再克隆整张 ds.strings)。
+    /// 显示路径取 `decoded.strings.as_deref().unwrap_or(&ds.strings)`。
+    pub strings: Option<Arc<Strings>>,
 }
 
 /// 时序序列:(t_ns, value, frame_idx) 升序
@@ -284,6 +302,9 @@ pub struct Series {
     pub key: String,
     pub unit: String,
     pub pts: Vec<(u64, f64, u32)>,
+    /// T6:多路复用分支信号所属 (选择器信号名, 本帧选择器值);非 mux 信号 = None。
+    /// 信号树按此二级折叠;选择器信号本身不记(其值即分组键)。
+    pub mux_of: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,6 +436,8 @@ pub struct ChannelMeta {
     pub spec_idx: Option<usize>,
     /// DBC 命中统计(MVP 体检卡):(解出信号的 CAN 帧数, CAN 帧总数);非 CAN 通道 = None
     pub dbc_hit: Option<(u32, u32)>,
+    /// CAN 错误帧计数(T9:不入数据流/帧表,单独计数;非 CAN 通道 = 0)
+    pub error_frames: u32,
 }
 
 /// 按需解码所需的配置快照(随数据集保存)
@@ -424,6 +447,28 @@ pub struct DecodeCtx {
     pub map: Option<crate::dissect::modbus::ModbusMap>,
     pub map104: Option<crate::dissect::map104::Map104>,
     pub dbc: Option<crate::dbc::Dbc>,
+}
+
+/// J1939 TP 重组后的完整多帧报文(帧表/多帧视图里作为一条「报文」展示)
+#[derive(Clone)]
+pub struct TpMsg {
+    pub t_ns: u64,
+    pub pgn: u32,
+    /// 报文总字节数
+    pub total: usize,
+    /// 参与重组的分片数
+    pub nfrag: usize,
+    pub payload: Vec<u8>,
+    /// 按 DBC 解出的信号数(无 DBC 时为 0)
+    pub n_sig: usize,
+    /// 解出的信号 (名称, 值, 单位)
+    pub sigs: Vec<(String, f64, String)>,
+    pub source: u16,
+    pub channel: u16,
+    /// 报文名(DBC 命中)或 "PGN 0x0600"
+    pub name: String,
+    /// 对应合成帧在 Dataset.frames 中的下标(排序后)
+    pub frame: u32,
 }
 
 /// 数据集(FR-3.7 规则热加载需要整体克隆,故 derive Clone)
@@ -438,6 +483,8 @@ pub struct Dataset {
     pub decoded: Vec<Option<Arc<Decoded>>>,
     pub signals: Vec<Series>,
     pub events: Vec<Event>,
+    /// TP 重组后的完整多帧报文(BCP/BRM/BCS 等)
+    pub tp_msgs: Vec<TpMsg>,
     pub channels: Vec<ChannelMeta>,
     pub strings: Strings,
     pub warnings: Vec<String>,

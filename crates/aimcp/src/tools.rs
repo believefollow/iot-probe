@@ -6,6 +6,7 @@
 use crate::collect::{self, CollectResult};
 use crate::config::{self, AiGateConfig};
 use crate::session::{self, SharedSession};
+use iotprobe_core::dissect::AnalyzeCfg;
 use iotprobe_core::model::Dataset;
 use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -60,6 +61,24 @@ pub struct ReadFramesParams {
     /// 最长收集秒数(TCP 默认 10s;连续 3s 无新数据也会提前返回;文件源忽略此参数)
     #[serde(default)]
     pub seconds: Option<f64>,
+    /// T11:DBC 文件路径(随收集载入,帧摘要解出命名信号;支持 candump/asc 等日志)
+    #[serde(default)]
+    pub dbc: Option<String>,
+    /// T11:规则包目录(含 rules.yaml;随收集载入并评估,产出规则事件/合成时间轴)
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// T11:按 CAN ID 过滤(如 "0x865ff11",29 位相等匹配);过滤先于抽稀,少量匹配不被丢掉
+    #[serde(default)]
+    pub id: Option<String>,
+    /// T11:按 DLC 过滤(如 4;同 ID 多 DLC 时区分命令/生命帧)
+    #[serde(default)]
+    pub dlc: Option<u8>,
+    /// T11:时间窗起(相对秒)
+    #[serde(default)]
+    pub t_from: Option<f64>,
+    /// T11:时间窗止(相对秒)
+    #[serde(default)]
+    pub t_to: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -85,6 +104,12 @@ pub struct QueryEventsParams {
     /// 配合数据源收集时的时长上限(TCP 默认 10s)
     #[serde(default)]
     pub seconds: Option<f64>,
+    /// T11:DBC 文件路径(随收集载入)
+    #[serde(default)]
+    pub dbc: Option<String>,
+    /// T11:规则包目录(随收集载入并评估)
+    #[serde(default)]
+    pub rules: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -92,6 +117,34 @@ pub struct ExportContextParams {
     /// 输出文件路径(绝对路径);缺省写到 ai-gate.json 所在目录(没有则当前目录)的 ai-gate-export/context-<时间戳>.json
     #[serde(default)]
     pub path: Option<String>,
+}
+
+/// T11:信号序列查询入参
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GetSignalSeriesParams {
+    /// 信号名(全等或 ·后缀匹配,如 "P44_Active_power_setpoint" 或 "RTT·参数设置→应答")
+    pub signal: String,
+    /// 数据源:回放/日志文件路径(给则先收集替换会话;支持 candump/asc 等)
+    #[serde(default)]
+    pub file: Option<String>,
+    /// T11:DBC 文件路径(配合 file 载入,解出命名信号)
+    #[serde(default)]
+    pub dbc: Option<String>,
+    /// T11:规则包目录(配合 file 载入)
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// 时间窗起(相对秒)
+    #[serde(default)]
+    pub t_from: Option<f64>,
+    /// 时间窗止(相对秒)
+    #[serde(default)]
+    pub t_to: Option<f64>,
+    /// 每序列最多返回点数(默认 2000,超限抽稀并标注)
+    #[serde(default)]
+    pub max_points: Option<usize>,
+    /// 配合 file 收集时的帧数上限(默认 100000,信号查询宜取全量)
+    #[serde(default)]
+    pub max_frames: Option<usize>,
 }
 
 // ---------- MCP Server ----------
@@ -132,11 +185,14 @@ impl AimcpServer {
     }
 
     /// 收集并写入共享会话(整体替换)。调用方保证 src 存在。
+    /// T11:dbc/rules 随收集载入分析配置(命名信号解码 + 规则评估 + 合成时间轴)。
     fn collect_into_session(
         &self,
         src: Source,
         max_frames: Option<usize>,
         seconds: Option<f64>,
+        dbc: Option<&str>,
+        rules: Option<&str>,
     ) -> Result<(CollectResult, String), String> {
         let (r, desc) = match &src {
             Source::File(path) => {
@@ -160,7 +216,8 @@ impl AimcpServer {
                 (r, format!("device:{name} (tcp:{})", dev.tcp))
             }
         };
-        self.session.set(session::Session::from_collect(r.clone(), desc.clone()));
+        let cfg = build_cfg(dbc, rules)?;
+        self.session.set(session::Session::from_collect(r.clone(), desc.clone(), cfg));
         Ok((r, desc))
     }
 
@@ -190,7 +247,7 @@ impl AimcpServer {
         let (collected, parsed_ok, bad_lines, gaps, epoch, warns, desc, stop_label, stop_text) =
             match Source::from_parts(p.device.as_deref(), p.tcp.as_deref(), p.file.as_deref()) {
                 Some(src) => {
-                    let (r, desc) = self.collect_into_session(src, p.max_frames, p.seconds)?;
+                    let (r, desc) = self.collect_into_session(src, p.max_frames, p.seconds, p.dbc.as_deref(), p.rules.as_deref())?;
                     (
                         r.records.len(),
                         r.stats.ok,
@@ -209,9 +266,17 @@ impl AimcpServer {
                 }
                 None => return Err("没有指定数据源(device/tcp/file),且当前会话为空;请给出数据源参数".into()),
             };
+        let (id, dlc, t_from, t_to) = (p.id.clone(), p.dlc, p.t_from, p.t_to);
+        let filtered = id.is_some() || dlc.is_some() || t_from.is_some() || t_to.is_some();
         self.session
             .with_analyze(|_s, ds: &Dataset| {
-                let (frames, sampled) = session::frames_json(ds);
+                // T11:有过滤条件 → 过滤先于抽稀(少量匹配帧全返回);否则均匀抽稀
+                let (frames, total_matched, sampled) = if filtered {
+                    session::frames_json_filtered(ds, id.as_deref(), dlc, t_from, t_to)
+                } else {
+                    let (f, s) = session::frames_json(ds);
+                    (f, ds.frames.len(), s)
+                };
                 json!({
                     "source": desc,
                     "collected": collected,
@@ -223,10 +288,12 @@ impl AimcpServer {
                     "epoch_ns": epoch,
                     "channels": session::channels_json(ds),
                     "warnings": warns,
+                    "filter": {"id": id, "dlc": dlc, "t_from": t_from, "t_to": t_to},
+                    "total_matched": total_matched,
                     "frames_returned": frames.len(),
                     "frames_sampled": sampled,
                     "frames": frames,
-                    "session_note": "这批帧已成为当前会话:query_events/export_context 默认使用它(read_frames 会整体替换会话)",
+                    "session_note": "这批帧已成为当前会话:query_events/export_context/get_signal_series 默认使用它(read_frames 会整体替换会话)",
                 })
             })
             .ok_or_else(|| "内部错误:会话读不到".to_string())
@@ -235,7 +302,7 @@ impl AimcpServer {
     fn do_query_events(&self, p: QueryEventsParams) -> Result<Value, String> {
         // 带数据源参数 → 先收集(替换会话);否则直接分析当前会话
         if let Some(src) = Source::from_parts(p.device.as_deref(), p.tcp.as_deref(), p.file.as_deref()) {
-            self.collect_into_session(src, p.max_frames, p.seconds)?;
+            self.collect_into_session(src, p.max_frames, p.seconds, p.dbc.as_deref(), p.rules.as_deref())?;
         } else if !self.session.has_data() {
             return Err("当前会话为空:先用 read_frames 收集帧,或在本次调用里给 device/tcp/file 参数".into());
         }
@@ -262,6 +329,33 @@ impl AimcpServer {
                     "events": events,
                     "evidence_note": "events[].frame 是证据帧号 = read_frames 返回的 frames[] 下标(frame_no),可直接引用回跳",
                 })
+            })
+            .ok_or_else(|| "内部错误:会话读不到".to_string())
+    }
+
+    /// T11:信号序列查询。给 file 则先收集(可带 dbc/rules);否则用当前会话。
+    fn do_get_signal_series(&self, p: GetSignalSeriesParams) -> Result<Value, String> {
+        if let Some(file) = &p.file {
+            self.collect_into_session(
+                Source::File(file.clone()),
+                Some(p.max_frames.unwrap_or(100_000)),
+                None,
+                p.dbc.as_deref(),
+                p.rules.as_deref(),
+            )?;
+        } else if !self.session.has_data() {
+            return Err("当前会话为空:先用 read_frames 收集帧,或给 file 参数(可带 dbc)".into());
+        }
+        let max_pts = p.max_points.unwrap_or(2000).clamp(1, 100_000);
+        let desc = self.session.source_desc().unwrap_or_default();
+        self.session
+            .with_analyze(|_s, ds: &Dataset| {
+                let mut v = session::signal_series_json(ds, &p.signal, p.t_from, p.t_to, max_pts);
+                v["source"] = json!(desc);
+                v["t_from"] = json!(p.t_from);
+                v["t_to"] = json!(p.t_to);
+                v["hint"] = json!("points[].frame_no 可回跳 read_frames;mux_of 标明多路复用归属(选择器+值)");
+                v
             })
             .ok_or_else(|| "内部错误:会话读不到".to_string())
     }
@@ -356,6 +450,27 @@ fn unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// T11:由 dbc/rules 路径构建分析配置(缺省 default;读失败 → 中文错误)
+fn build_cfg(dbc: Option<&str>, rules: Option<&str>) -> Result<AnalyzeCfg, String> {
+    let mut cfg = AnalyzeCfg::default();
+    if let Some(p) = dbc {
+        let (text, _enc) = iotprobe_core::textio::read_text(std::path::Path::new(p))
+            .map_err(|e| format!("读 DBC {p} 失败: {e}"))?;
+        let parsed = iotprobe_core::dbc::parse(&text);
+        if parsed.msgs.is_empty() {
+            return Err(format!("DBC {p} 中没有可识别的报文(BO_)"));
+        }
+        cfg.dbc = Some(parsed);
+    }
+    if let Some(d) = rules {
+        cfg.rule_packs.push(
+            iotprobe_core::rules::load_pack_dir(std::path::Path::new(d))
+                .map_err(|e| format!("规则包 {d} 加载失败: {e}"))?,
+        );
+    }
+    Ok(cfg)
+}
+
 /// 设备名清单(错误信息用)
 fn list_names(cfg: &AiGateConfig) -> String {
     if cfg.devices.is_empty() {
@@ -385,7 +500,7 @@ impl AimcpServer {
     /// 收集帧并返回结构化帧列表(ts/通道/方向/hex/解析摘要);结果写入当前会话。
     #[tool(
         name = "read_frames",
-        description = "收集总线帧并返回结构化列表:每帧含 frame_no/t_rel/t_wall/channel/dir/proto/hex/summary(协议解析摘要)。数据源三选一:device=ai-gate.json 设备名;tcp=直连地址 host:port(serbox NDJSON 帧流 3333);file=.ndjson 回放文件路径。可选 max_frames(默认 200,上限 100000)、seconds(TCP 最长收集秒数,默认 10s;连续 3s 无新数据提前返回)。不带数据源参数时复用当前会话的帧(便于复查)。收集结果成为当前会话(read_frames 会整体替换会话);排故时用 query_events 先看事件。",
+        description = "收集总线帧并返回结构化列表:每帧含 frame_no/t_rel/t_wall/channel/dir/proto/hex/summary(协议解析摘要)。数据源三选一:device=ai-gate.json 设备名;tcp=直连地址 host:port(serbox NDJSON 帧流 3333);file=日志文件路径(.ndjson 录制 或 candump/asc/blf/pcap/hexlog 等,自动嗅探)。可选 dbc=DBC 文件路径(解出命名信号进 summary)、rules=规则包目录(评估规则/合成无时间戳日志的时间轴)、max_frames(默认 200,上限 100000)、seconds(TCP 默认 10s)。过滤:id=0x865ff11(按 CAN ID)、dlc=4、t_from/t_to(相对秒)——过滤先于抽稀,少量匹配帧全部返回不被丢掉。不带数据源参数时复用当前会话。收集结果成为当前会话(整体替换);排故先 query_events 看事件,看曲线用 get_signal_series。",
         annotations(read_only_hint = true)
     )]
     fn read_frames(&self, Parameters(p): Parameters<ReadFramesParams>) -> Result<CallToolResponse, McpError> {
@@ -403,6 +518,19 @@ impl AimcpServer {
     )]
     fn query_events(&self, Parameters(p): Parameters<QueryEventsParams>) -> Result<CallToolResponse, McpError> {
         match self.do_query_events(p) {
+            Ok(v) => text_response(v.to_string()),
+            Err(e) => error_response(e),
+        }
+    }
+
+    /// T11:查询命名信号的时序序列(值/时间/证据帧号),支持时间窗与多路复用归属。
+    #[tool(
+        name = "get_signal_series",
+        description = "查询命名信号的时序序列:返回 series[{key, unit, points[{t_rel,t_ns,value,frame_no}], mux_of}]。signal=信号名(全等或 ·后缀匹配,如 P44_Active_power_setpoint / RTT·参数设置→应答)。给 file=日志路径(candump/asc 等)+ dbc=DBC 路径则先收集再解出命名信号;否则用当前会话(read_frames 带 dbc 收集后即可查)。可选 t_from/t_to(相对秒)时间窗、max_points(默认 2000,超限抽稀标注)。看某信号随时间变化/越限/多路复用分支时用;frame_no 可回跳 read_frames。",
+        annotations(read_only_hint = true)
+    )]
+    fn get_signal_series(&self, Parameters(p): Parameters<GetSignalSeriesParams>) -> Result<CallToolResponse, McpError> {
+        match self.do_get_signal_series(p) {
             Ok(v) => text_response(v.to_string()),
             Err(e) => error_response(e),
         }

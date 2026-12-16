@@ -167,14 +167,37 @@ pub fn collect_tcp(
     Ok(finish(pipe, out, stop))
 }
 
-/// 读回放 .ndjson / .jsonl 文件(与实时同一解析器)。
-/// max_frames 只做「取最早 N 帧」的截断;文件读完后即返回。
+/// 读日志文件。T11:不再限于 NDJSON —— candump/asc/blf/pcap/hexlog 等走 core ingest 全格式嗅探;
+/// .ndjson/.jsonl 仍走实时管线(保留坏行/丢帧统计)。max_frames 只做「取最早 N 帧」截断。
 pub fn collect_file(
     path: &std::path::Path,
     max_frames: Option<usize>,
     alias_prefix: Option<&str>,
 ) -> Result<CollectResult, String> {
     let max = norm_max(max_frames);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext != "ndjson" && ext != "jsonl" {
+        // T11:全格式日志(candump/asc/blf/pcap/hexlog…)经 core ingest 解析
+        let src = iotprobe_core::ingest::read_file(path)
+            .map_err(|e| format!("解析日志 {} 失败: {e}", path.display()))?;
+        let mut recs = src.records;
+        let full = recs.len();
+        let gaps = recs.iter().filter(|r| r.gap_n > 0).count() as u64;
+        let stop = if full >= max {
+            recs.truncate(max);
+            StopReason::MaxFrames
+        } else {
+            StopReason::FileEof
+        };
+        return Ok(CollectResult {
+            records: recs,
+            labels: src.chan_labels,
+            warnings: src.warnings,
+            epoch_ns: src.epoch_ns,
+            stats: LiveStats { ok: full as u64, bad: 0, gaps },
+            stop,
+        });
+    }
     let bytes =
         std::fs::read(path).map_err(|e| format!("打开回放文件 {} 失败: {e}", path.display()))?;
     let mut pipe = Pipeline::new(None, alias_prefix);
@@ -266,5 +289,23 @@ mod tests {
     #[test]
     fn collect_tcp_bad_addr_errors() {
         assert!(collect_tcp("127.0.0.1:1", Some(5), Some(1.0), None).is_err(), "无监听端口应报错");
+    }
+}
+
+#[cfg(test)]
+mod candump_tests {
+    use super::*;
+    #[test]
+    fn collect_file_candump_full_format() {
+        // T11:非 NDJSON 日志(candump)走 core ingest 全格式
+        let dir = std::env::temp_dir().join("iotprobe_aimcp_candump_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.log");
+        std::fs::write(&path, "(000.000000) can0 0865FF11 [4] 2C 00 64 00\n(000.001000) can0 086511FD [4] 2C 00 64 00\n").unwrap();
+        let r = collect_file(&path, None, None).unwrap();
+        assert_eq!(r.records.len(), 2);
+        assert_eq!(r.stop, StopReason::FileEof);
+        assert_eq!(r.records[0].can_id, Some(0x0865FF11 | 0x8000_0000));
+        let _ = std::fs::remove_file(&path);
     }
 }

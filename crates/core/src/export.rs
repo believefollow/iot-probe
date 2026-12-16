@@ -534,7 +534,7 @@ pub fn checkup_html_frag(ds: &Dataset, name: &str) -> String {
     h.push_str("</table>");
 
     // 通道表
-    h.push_str("<h3>通道</h3><table><tr><th>通道</th><th>协议</th><th>帧数</th><th>跨度</th><th>时基</th><th>DBC 覆盖</th></tr>");
+    h.push_str("<h3>通道</h3><table><tr><th>通道</th><th>协议</th><th>帧数</th><th>跨度</th><th>时基</th><th>DBC 覆盖</th><th>错误帧</th></tr>");
     for ch in &ds.channels {
         let idxs: Vec<_> = ds.frames.iter().filter(|f| f.source == ch.source && f.channel == ch.id).collect();
         let span = idxs
@@ -545,8 +545,9 @@ pub fn checkup_html_frag(ds: &Dataset, name: &str) -> String {
             .dbc_hit
             .map(|(a, b)| format!("{}%({}/{})", if b > 0 { a * 100 / b } else { 0 }, a, b))
             .unwrap_or_else(|| "-".into());
+        let errs = if ch.error_frames > 0 { format!("<span class=warn>{}</span>", ch.error_frames) } else { "0".into() };
         h.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{span}</td><td>{}</td><td>{dbc}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{span}</td><td>{}</td><td>{dbc}</td><td>{errs}</td></tr>",
             hesc(&ch.label),
             ch.proto.label(),
             idxs.len(),

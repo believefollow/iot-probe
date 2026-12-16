@@ -15,8 +15,15 @@ pub struct CandLine {
     pub ext: bool,
     pub fd: bool,
     pub rtr: bool,
+    /// CAN FD flags 半字节(BRS/ESI 等,##后第一位);不是数据字节(T9)
+    pub flags: Option<u8>,
+    /// 错误帧(CAN_ERR_FLAG id≥0x2000_0000 或 #X):不入数据流,只计数+Info 事件(T9)
+    pub err: bool,
     pub data: Vec<u8>,
 }
+
+/// SocketCAN 错误帧标志位(can_id.h CAN_ERR_FLAG)
+pub const CAN_ERR_FLAG: u32 = 0x2000_0000;
 
 fn parse_data_hex(s: &str, out: &mut Vec<u8>) {
     for k in (0..s.len()).step_by(2) {
@@ -45,31 +52,37 @@ pub fn parse_line(line: &str) -> Option<CandLine> {
     }
     let rest = parts.next()?.to_string();
     if let Some(hash2) = rest.find("##") {
-        // FD
+        // FD:##后第一位是 flags 半字节(BRS/ESI),单独保存不进数据(T9:此前被当第一个数据字节)
         let idpart = &rest[..hash2];
         let id: u32 = u32::from_str_radix(idpart, 16).ok()?;
         let ext = idpart.len() > 3;
         let after = &rest[hash2 + 2..];
         let flags = after.chars().next()?.to_digit(16)? as u8;
-        let mut data = vec![flags];
+        let mut data = Vec::new();
         parse_data_hex(&after[1..], &mut data);
-        return Some(CandLine { t, ifname, id, ext, fd: true, rtr: false, data });
+        let err = id & CAN_ERR_FLAG != 0;
+        return Some(CandLine { t, ifname, id, ext, fd: true, rtr: false, flags: Some(flags), err, data });
     }
     if let Some(hash) = rest.find('#') {
         let idpart = &rest[..hash];
         let id: u32 = u32::from_str_radix(idpart, 16).ok()?;
         let ext = idpart.len() > 3;
         let after = &rest[hash + 1..];
+        // 错误帧:CAN_ERR_FLAG 或 #X 载荷(T9)
+        let err = id & CAN_ERR_FLAG != 0 || after == "X";
         if after == "R" || after.starts_with('R') {
-            return Some(CandLine { t, ifname, id, ext, fd: false, rtr: true, data: vec![] });
+            return Some(CandLine { t, ifname, id, ext, fd: false, rtr: true, flags: None, err, data: vec![] });
         }
         let mut data = Vec::new();
-        parse_data_hex(after, &mut data);
-        return Some(CandLine { t, ifname, id, ext, fd: false, rtr: false, data });
+        if !err {
+            parse_data_hex(after, &mut data);
+        }
+        return Some(CandLine { t, ifname, id, ext, fd: false, rtr: false, flags: None, err, data });
     }
     // 带空格形式: id [dlc] bytes
     let id: u32 = u32::from_str_radix(&rest, 16).ok()?;
     let ext = rest.len() > 3;
+    let err = id & CAN_ERR_FLAG != 0;
     let mut data = Vec::new();
     let mut toks = parts.peekable();
     if let Some(n) = toks.peek() {
@@ -86,7 +99,7 @@ pub fn parse_line(line: &str) -> Option<CandLine> {
             parse_data_hex(tok, &mut data);
         }
     }
-    Some(CandLine { t, ifname, id, ext, fd: false, rtr: false, data })
+    Some(CandLine { t, ifname, id, ext, fd: false, rtr: false, flags: None, err, data })
 }
 
 pub fn looks_like_candump(text: &str) -> bool {
@@ -143,7 +156,12 @@ pub fn parse(
             data,
         );
         r.channel = ch;
-        r.can_id = Some((c.id & 0x1FFF_FFFF) | ((c.ext as u32) << 31));
+        r.can_id = if c.err {
+            // 错误帧:保留类别字(CAN_ERR_FLAG|class),dissect 层不入数据流只计数+Info(T9)
+            Some(c.id | CAN_ERR_FLAG)
+        } else {
+            Some((c.id & 0x1FFF_FFFF) | ((c.ext as u32) << 31))
+        };
         out.push(r);
     }
     for (name, &id) in &ch_map {
@@ -178,8 +196,35 @@ mod tests {
         assert_eq!(out[0].data.as_ref(), &[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33]);
         assert_eq!(out[0].channel, 0);
         assert_eq!(out[2].proto, Proto::CanFd);
+        // T9:FD flags 半字节(1)不是数据字节,载荷只有 4B
+        assert_eq!(out[2].data.as_ref(), &[0xDE, 0xAD, 0xBE, 0xEF], "FD flags 不得混入数据");
         assert_eq!(out[3].data.len(), 0);
         assert!(eb.is_some());
         assert_eq!(labels.get(&0).unwrap(), "can0");
+    }
+
+    #[test]
+    fn fd_payload_and_error_frames() {
+        // T9 夹具 fd_err.log 同构:FD 行载荷不错位;错误帧保留类别字供 dissect 计数
+        let text = "\
+(000.000000)  can0  086511FD##12C006400
+(000.001000)  can0  20000080   [8]  00 04 00 00 00 00 00 00
+(000.002000)  can0  20000004#X
+";
+        let mut out = vec![];
+        let mut labels = HM::new();
+        let mut eb = None;
+        let mut w = vec![];
+        parse(text, &mut out, &mut labels, &mut eb, &mut w);
+        assert_eq!(out.len(), 3, "错误帧保留记录供 hex 回看,但不入帧表(dissect 层跳过)");
+        // FD:4B 载荷 2C 00 64 00(ParamId=44),flags=1 不进数据
+        assert_eq!(out[0].proto, Proto::CanFd);
+        assert_eq!(out[0].data.as_ref(), &[0x2C, 0x00, 0x64, 0x00]);
+        assert_eq!(out[0].can_id, Some(0x086511FD | 0x8000_0000));
+        // 错误帧:can_id 带 CAN_ERR_FLAG,类别可辨
+        assert_eq!(out[1].can_id, Some(0x20000080));
+        assert_eq!(out[2].can_id, Some(0x20000004));
+        assert!(out[1].can_id.unwrap() & CAN_ERR_FLAG != 0);
+        assert!(out[2].can_id.unwrap() & CAN_ERR_FLAG != 0);
     }
 }

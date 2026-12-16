@@ -7,5 +7,6 @@ pub mod dbc;
 pub mod ingest;
 pub mod dissect;
 pub mod rules;
+pub mod timeline;
 pub mod topology;
 pub mod export;

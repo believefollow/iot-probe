@@ -11,6 +11,7 @@ pub fn live_frame_json(f: &LiveFrame) -> String {
         BusKind::CanFd => "canfd",
         BusKind::Uart => "uart",
         BusKind::Ecat => "ecat",
+        BusKind::Tcp => "tcp",
     };
     let dir = match f.dir {
         Dir::Rx => "rx",

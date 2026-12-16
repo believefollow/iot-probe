@@ -249,6 +249,8 @@ pub struct App {
     sel_path: Vec<usize>,
     want_scroll: Option<u32>,
     filter: String,
+    /// 命名视图预设(视图条一键切换)
+    views: Vec<ViewPreset>,
     proto_filter: HashMap<Proto, bool>,
     shown: Vec<u32>,
     sig_sel: HashSet<String>,
@@ -307,8 +309,17 @@ pub struct App {
     inj_speed_idx: usize,
     inj_preview: Option<InjPreview>,
     inj_handle: Option<crate::tx::InjHandle>,
-    /// 底部视图 tab(0=帧表 1=通道 2=聚合)
     bottom_view: usize,
+    /// 视图区双视图:同时显示两个视图(上下布局=左右两栏;左右分屏=上下两栏)
+    split: bool,
+    /// 同屏分屏:视图区移到右侧与曲线并排(曲线在左,视图区在右)
+    split_lr: bool,
+    /// 双视图时第二栏的视图(0 帧表 / 1 通道 / 2 聚合 / 3 多帧)
+    bottom_view2: usize,
+    /// 第二栏帧表的独立过滤条件
+    filter2: String,
+    /// 第二栏帧表的可见帧(与 filter2 对应)
+    shown2: Vec<u32>,
     /// 主页面切换(0=工作台 1=配置中心):配置整页铺开,不再散落弹窗
     page: usize,
     /// 配置中心场景视图(0=离线分析 1=现场排故含产线抽测 2=数据喂AI 3=模拟联调 4=全部配置)
@@ -351,6 +362,16 @@ pub struct App {
     show_tx: bool,
     /// 选中帧横条展开态(false=仅一行摘要)
     sel_expanded: bool,
+    /// 「报文详情」窗口(双击帧表 / 多帧行打开):显示某一帧的全部参数
+    detail_open: bool,
+    /// 详情窗口当前显示的帧
+    detail_frame: Option<u32>,
+    /// 详情窗口跟随选中(点哪行看哪行;取消 = 固定在当前帧)
+    detail_follow: bool,
+    /// 详情表里鼠标悬停的参数所占字节(hex 高亮)
+    detail_hover: Option<(usize, usize)>,
+    /// 同 ID 报文前后跳转的缓存:(数据集指针, 帧号, 上一条, 下一条)
+    detail_nav: (usize, u32, Option<u32>, Option<u32>),
     /// 解析后的 DBC(与 dbc_path 同步;信号分组显示报文名用)
     dbc: Option<iotprobe_core::dbc::Dbc>,
     /// 已折叠的信号组(组键;内存态不持久化)
@@ -367,11 +388,19 @@ pub struct App {
     dbc_library: Vec<DbcLibEntry>,
     /// 报文键 → 定义它的 DBC 名(侧栏分节展示;apply_dataset 时重建)
     dbc_attr: HashMap<u32, String>,
+    /// T5:信号键 → CM_ 中文注释(DBC/数据集变化时重建,信号树/详情展示用)
+    sig_comments: HashMap<String, String>,
     /// 本次数据集是否已尝试过自动匹配(防循环)
     auto_match_done: bool,
     /// 当前启用的 DBC 路径集(可多选,按序合并)
     dbc_paths: Vec<PathBuf>,
     dbc_library_remove: Option<PathBuf>,
+    /// 本机扫描发现的库外 DBC(路径留在原处不复制;随会话持久化)
+    dbc_ext_paths: Vec<PathBuf>,
+    /// 当前数据对各 DBC 的命中缓存(路径 → 命中 ID 数, 信号数);随数据集重建,协议库列表显示用
+    dbc_hits: HashMap<PathBuf, (usize, usize)>,
+    /// 当前数据的 CAN ID 全集(报文键 → 帧数);自动匹配打分缓存,随数据集重建
+    ds_ids: HashMap<u32, u32>,
     map_path: Option<PathBuf>,
     /// IEC 104 信息体点表(MVP ②)
     map104_path: Option<PathBuf>,
@@ -440,6 +469,7 @@ impl App {
             sel_path: vec![],
             want_scroll: None,
             filter: String::new(),
+            views: vec![],
             proto_filter: HashMap::new(),
             shown: vec![],
             sig_sel: HashSet::new(),
@@ -484,6 +514,11 @@ impl App {
             inj_preview: None,
             inj_handle: None,
             bottom_view: 0,
+            split: false,
+            split_lr: false,
+            bottom_view2: 3,
+            filter2: String::new(),
+            shown2: vec![],
             page: 0,
             scene: 0,
             help_open: false,
@@ -516,6 +551,11 @@ impl App {
             term_err: None,
             show_tx: false,
             sel_expanded: false,
+            detail_open: false,
+            detail_frame: None,
+            detail_follow: true,
+            detail_hover: None,
+            detail_nav: (0, u32::MAX, None, None),
             dbc: None,
             sig_group_closed: HashSet::new(),
             sig_filter: String::new(),
@@ -527,9 +567,13 @@ impl App {
             dbc_path: None,
             dbc_library: dbc_library_load(),
             dbc_attr: HashMap::new(),
+            sig_comments: HashMap::new(),
             auto_match_done: false,
             dbc_paths: vec![],
             dbc_library_remove: None,
+            dbc_ext_paths: vec![],
+            dbc_hits: HashMap::new(),
+            ds_ids: HashMap::new(),
             map_path: None,
             map104_path: None,
             topo_path: None,
@@ -584,7 +628,7 @@ impl App {
                 app.custom_paths = sess.custom_paths;
                 app.dbc_path = sess.dbc;
                 app.dbc_paths = sess.dbcs;
-                app.dbc = parse_dbc_of(&app.dbc_path);
+                app.dbc = parse_dbc_of(&app.dbc_path).map(|d| (*d).clone());
                 app.map_path = sess.map;
                 app.map104_path = sess.map104;
                 app.topo_path = sess.topo.clone();
@@ -598,6 +642,13 @@ impl App {
                 app.rule_dirs = sess.rule_dirs;
                 app.gap_ms = sess.gap_ms;
                 app.filter = sess.filter.clone();
+                app.views = sess.views.clone();
+                app.split = sess.split;
+                app.split_lr = sess.split_lr;
+                app.bottom_view = sess.bottom_view;
+                app.bottom_view2 = sess.bottom_view2;
+                app.filter2 = sess.filter2.clone();
+                app.dbc_ext_paths = sess.dbc_ext.clone();
                 app.saved_sigs = sess.sig_sel;
                 app.fav_sigs = sess.fav_sigs.into_iter().collect();
                 app.color_ov = sess.color_ov;
@@ -648,7 +699,7 @@ impl App {
                     .collect();
                 self.map_path = Some(dir.join("configs/modbus_map.json")).filter(|p| p.exists());
                 self.dbc_path = Some(dir.join("motor.dbc")).filter(|p| p.exists());
-                self.dbc = parse_dbc_of(&self.dbc_path);
+                self.dbc = parse_dbc_of(&self.dbc_path).map(|d| (*d).clone());
                 self.rule_dirs = std::fs::read_dir(dir.join("rules-pack"))
                     .map(|rd| {
                         rd.filter_map(|e| e.ok())
@@ -784,6 +835,7 @@ impl App {
         self.dbc = self.dbc_all();
         self.rebuild_dbc_attr();
         self.ds = Some(Arc::new(ds));
+        self.rebuild_sig_comments();
         // D2:会话标签随数据源更新(crash 日志带上它)
         set_session_tag(&self.ds.as_ref().unwrap().name);
         // 拓扑评估(MVP ③):有拓扑定义时重算缓存
@@ -793,31 +845,60 @@ impl App {
             .and_then(|topo| self.ds.as_ref().map(|ds| iotprobe_core::topology::evaluate(ds, topo)));
         self.rebuild_shown();
         if !live {
+            if let Some(dsn) = self.ds.clone() {
+                let idset = dataset_id_set(&dsn);
+                // 各候选 DBC 对当前数据的命中缓存(协议库 + 库外发现 + 日志同目录),配置中心列表显示用
+                self.dbc_hits.clear();
+                for p in self.dbc_match_candidates() {
+                    if let Some(d) = parse_dbc_of(&Some(p.clone())) {
+                        let sc = dbc_score_ids(&d, &idset);
+                        if sc.0 > 0 {
+                            self.dbc_hits.insert(p, sc);
+                        }
+                    }
+                }
+                self.ds_ids = idset;
+            }
             // 智能自动匹配:CAN 数据 + 协议库有货 + (未启用任何 DBC 或 启用集对新数据零命中)
             // → 静默换最优协议并重新解码(每数据集一次,防循环)
             let ds_now = self.ds.clone();
             if let Some(ds_now) = ds_now {
                 let can_cnt = ds_now.frames.iter().filter(|f| matches!(f.proto, Proto::Can | Proto::CanFd)).count();
-                if can_cnt > 0 && !self.dbc_library.is_empty() && !self.auto_match_done {
+                if can_cnt > 0 && !self.auto_match_done {
                     self.auto_match_done = true;
-                    if self.active_dbc_paths().is_empty() || self.dbc_paths_hits(&ds_now) == 0 {
-                        if let Some((score, p)) = self.dbc_match_best(&ds_now) {
-                            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            self.dbc_paths.clear();
-                            self.dbc_paths.push(p);
+                    if self.active_dbc_paths().is_empty() || self.dbc_paths_hits() == 0 {
+                        let scored = self.dbc_match_all(&self.ds_ids);
+                        let enabled = dbc_match_pick(&scored);
+                        if !enabled.is_empty() {
+                            let parts: Vec<String> = enabled
+                                .iter()
+                                .map(|p| {
+                                    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                    let (ids, sigs) = scored.iter().find(|(q, ..)| q == p).map(|(_, i, s, _)| (*i, *s)).unwrap_or((0, 0));
+                                    format!("{name}(命中 {ids} 个 ID · {sigs} 信号)")
+                                })
+                                .collect();
+                            self.dbc_paths = enabled;
                             self.rebuild_dbc_attr();
                             self.dbc = self.dbc_all();
-                            self.status = format!("已自动匹配协议: {name}(命中 {score} 个信号定义),正在重新解码…");
+                            self.status = format!("已自动匹配协议: {} —— 正在重新解码…", parts.join(" + "));
                             let files = self.last_files.clone();
                             let dsname = ds_now.name.clone();
                             self.start_load(files, dsname);
+                        } else if self.dbc_library.is_empty() && self.dbc_ext_paths.is_empty() {
+                            self.status.push_str(" | 协议库为空:把 .dbc 放进 protocols/ 目录、【配置中心 → 协议解析】导入,或点「🔍 扫描本机」自动发现散落的 .dbc");
                         } else {
-                            self.status.push_str(" | 协议库中没有 DBC 能匹配此数据的 CAN ID(可导入自定义协议)");
+                            match scored.iter().find(|(_, ids, _, _)| *ids > 0) {
+                                Some((p, ids, sigs, _)) => {
+                                    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                    self.status.push_str(&format!(
+                                        " | 最接近的协议 {name} 只命中 {ids} 个 ID/{sigs} 信号(低于启用阈值,未改启用集;可手动勾选或导入)"
+                                    ));
+                                }
+                                None => self.status.push_str(" | 协议库中没有 DBC 能匹配此数据的 CAN ID(可导入自定义协议)"),
+                            }
                         }
                     }
-                } else if can_cnt > 0 && self.active_dbc_paths().is_empty() && self.dbc_library.is_empty() && !self.auto_match_done {
-                    self.status.push_str(" | 协议库为空:把 .dbc 放进 protocols/ 目录或【配置中心 → 协议解析】导入");
-                    self.auto_match_done = true;
                 }
             }
             self.save_session();
@@ -2166,20 +2247,62 @@ impl App {
         ui.label(egui::RichText::new(st).size(10.0).monospace().color(col));
     }
 
+    /// 单帧过滤词匹配:id:XXXX(CAN ID) / pgn:XXXX(J1939 PGN) / !词(排除) / 普通子串
+    fn frame_tok_ok(ds: &Dataset, fr: &iotprobe_core::model::Frame, tok: &str) -> bool {
+        if let Some(v) = tok.strip_prefix("id:") {
+            let want = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok();
+            let raw = ds.records.get(fr.record as usize).and_then(|r| r.can_id);
+            return matches!((want, raw), (Some(w), Some(r)) if (r & 0x1FFF_FFFF) == w);
+        }
+        // T4:按 DLC 过滤(同 ID 多 DLC 时区分生命帧/参数命令),如 dlc:4
+        if let Some(v) = tok.strip_prefix("dlc:") {
+            return v.trim().parse::<u32>().map(|w| fr.len == w).unwrap_or(false);
+        }
+        if let Some(v) = tok.strip_prefix("pgn:") {
+            let want = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok();
+            let Some(r) = ds.records.get(fr.record as usize).and_then(|r| r.can_id) else { return false };
+            let id = r & 0x1FFF_FFFF;
+            let pf = (id >> 16) & 0xFF;
+            let pgn = if pf >= 0xF0 { (pf << 8) | ((id >> 8) & 0xFF) } else { pf << 8 };
+            return Some(pgn) == want;
+        }
+        let hay = format!("{} {} {}", fr.summary, fr.proto.label(), ds.channel_label(fr.source, fr.channel)).to_lowercase();
+        if let Some(v) = tok.strip_prefix('!') {
+            return !hay.contains(v);
+        }
+        hay.contains(tok)
+    }
+
     fn rebuild_shown(&mut self) {
-        let Some(ds) = self.ds.as_ref() else { return };
-        let f = self.filter.trim().to_lowercase();
+        // 两栏帧表各按自己的过滤条件重算(排序 / 协议开关共用)
+        let f1 = self.filter.clone();
+        self.shown = self.shown_for(&f1);
+        let f2 = self.filter2.clone();
+        self.shown2 = self.shown_for(&f2);
+    }
+
+    /// 设置某一栏的过滤条件并刷新可见帧(第二栏仅在双视图 / 同屏分屏时显示)
+    fn set_pane_filter(&mut self, second: bool, f: String) {
+        if second {
+            self.filter2 = f;
+        } else {
+            self.filter = f;
+        }
+        self.rebuild_shown();
+    }
+
+    /// 按过滤表达式与当前排序算出可见帧
+    fn shown_for(&self, filter: &str) -> Vec<u32> {
+        let Some(ds) = self.ds.as_ref() else { return vec![] };
+        // 过滤语法:空白分隔=同时满足;id:XXXX 按 CAN ID;pgn:XXXX 按 J1939 PGN;!词=排除
+        let toks: Vec<String> = filter.split_whitespace().map(|s| s.to_lowercase()).collect();
         let mut v: Vec<u32> = ds
             .frames
             .iter()
             .enumerate()
             .filter(|(_, fr)| {
                 let proto_ok = self.proto_filter.get(&fr.proto).copied().unwrap_or(true);
-                let text_ok = f.is_empty()
-                    || fr.summary.to_lowercase().contains(&f)
-                    || fr.proto.label().to_lowercase().contains(&f)
-                    || ds.channel_label(fr.source, fr.channel).to_lowercase().contains(&f);
-                proto_ok && text_ok
+                proto_ok && (toks.is_empty() || toks.iter().all(|t| Self::frame_tok_ok(ds, fr, t)))
             })
             .map(|(i, _)| i as u32)
             .collect();
@@ -2196,7 +2319,7 @@ impl App {
         if self.sort.1 {
             v.reverse();
         }
-        self.shown = v;
+        v
     }
 
     /// 详情解码:存储树优先,懒解码通道按需解码并缓存
@@ -2235,6 +2358,13 @@ impl App {
             dark: self.dark,
             gap_ms: self.gap_ms,
             filter: self.filter.clone(),
+            views: self.views.clone(),
+            split: self.split,
+            split_lr: self.split_lr,
+            bottom_view: self.bottom_view,
+            bottom_view2: self.bottom_view2,
+            filter2: self.filter2.clone(),
+            dbc_ext: self.dbc_ext_paths.clone(),
             scene: self.scene,
         };
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -2316,6 +2446,8 @@ impl App {
         let Some(idpart) = g.strip_prefix("CAN ") else {
             return g.to_string();
         };
+        // T4:去掉 DLC 长度后缀("CAN 0x860FF11x/4" → "0x860FF11x"),组名仍按报文
+        let idpart = idpart.split('/').next().unwrap_or(idpart);
         let (hex, ext) = match idpart.strip_suffix('x') {
             Some(h) => (h.trim_start_matches("0x"), true),
             None => (idpart.trim_start_matches("0x"), false),
@@ -2324,10 +2456,21 @@ impl App {
             return g.to_string();
         };
         let key = iotprobe_core::dbc::msg_key(id, ext);
-        if let Some(m) = self.dbc.as_ref().and_then(|d| d.msgs.get(&key)) {
+        if let Some(m) = self.dbc.as_ref().and_then(|d| d.defs(key).into_iter().next()) {
             return format!("{} · 0x{:X}{}", m.name, id, if ext { "x" } else { "" });
         }
         g.to_string()
+    }
+
+    /// T5:重建信号键 → CM_ 中文注释缓存(DBC/数据集变化时调用)
+    fn rebuild_sig_comments(&mut self) {
+        self.sig_comments.clear();
+        let (Some(ds), Some(dbc)) = (&self.ds, &self.dbc) else { return };
+        for s in &ds.signals {
+            if let Some(c) = lookup_sig_comment(dbc, &s.key) {
+                self.sig_comments.insert(s.key.clone(), c);
+            }
+        }
     }
 
     /// FR-3.7 规则热加载:从磁盘重读规则包 → reload_rules 热替换规则事件。
@@ -2564,6 +2707,22 @@ struct Session {
     filter: String,
     #[serde(default)]
     scene: usize,
+    /// 命名视图预设(过滤+排序+显示模式),随会话持久化
+    #[serde(default)]
+    views: Vec<ViewPreset>,
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    split_lr: bool,
+    #[serde(default)]
+    bottom_view: usize,
+    #[serde(default)]
+    bottom_view2: usize,
+    #[serde(default)]
+    filter2: String,
+    /// 本机扫描发现的库外 DBC(持久化;文件不复制)
+    #[serde(default)]
+    dbc_ext: Vec<PathBuf>,
 }
 
 /// 回放注入预览:离线读取录制文件 → CAN 帧列表 + 白名单预检
@@ -2590,6 +2749,44 @@ fn load_injection_preview(path: &PathBuf, whitelist_text: &str) -> Result<InjPre
     Ok(InjPreview { frames, duration_s, out_of_wl })
 }
 
+/// 命名视图预设:一组「过滤条件 + 排序 + 底部显示模式」,用于快速切换排故视角
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ViewPreset {
+    name: String,
+    filter: String,
+    #[serde(default)]
+    bottom_view: usize,
+    /// 排序列(SortKey 序号)与升降序
+    #[serde(default)]
+    sort: u8,
+    #[serde(default)]
+    sort_desc: bool,
+}
+
+fn sort_key_to_u8(k: views::SortKey) -> u8 {
+    match k {
+        views::SortKey::Idx => 0,
+        views::SortKey::Time => 1,
+        views::SortKey::Dt => 2,
+        views::SortKey::Dir => 3,
+        views::SortKey::Proto => 4,
+        views::SortKey::Chan => 5,
+        views::SortKey::Len => 6,
+    }
+}
+
+fn sort_key_from_u8(v: u8) -> views::SortKey {
+    match v {
+        1 => views::SortKey::Time,
+        2 => views::SortKey::Dt,
+        3 => views::SortKey::Dir,
+        4 => views::SortKey::Proto,
+        5 => views::SortKey::Chan,
+        6 => views::SortKey::Len,
+        _ => views::SortKey::Idx,
+    }
+}
+
 fn session_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -2604,14 +2801,34 @@ fn load_session() -> Option<Session> {
     serde_json::from_str(&text).ok()
 }
 
-/// 读 DBC 文件为解析结果(路径不存在/读失败 → None;GBK 自动回退)
-fn parse_dbc_of(p: &Option<PathBuf>) -> Option<iotprobe_core::dbc::Dbc> {
+/// 读 DBC 文件为解析结果(路径不存在/读失败 → None;GBK 自动回退)。
+/// T10:Arc 缓存(按 路径+mtime+长度 失效),避免协议库打分/自动匹配/分节重建多处重复读盘解析
+/// (v2.1 1767 信号,解析昂贵)。文件改动后 mtime/len 变化自动重解析。
+fn parse_dbc_of(p: &Option<PathBuf>) -> Option<Arc<iotprobe_core::dbc::Dbc>> {
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<HashMap<PathBuf, (std::time::SystemTime, u64, Arc<iotprobe_core::dbc::Dbc>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     let p = p.as_ref()?;
+    let meta = std::fs::metadata(p).ok()?;
+    let mtime = meta.modified().ok()?;
+    let len = meta.len();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(c) = cache.lock() {
+        if let Some((mt, ln, d)) = c.get(p) {
+            if *mt == mtime && *ln == len {
+                return Some(d.clone());
+            }
+        }
+    }
     let (text, enc) = iotprobe_core::textio::read_text(p).ok()?;
     if enc != "UTF-8" {
         eprintln!("提示: DBC 非 UTF-8(按 {enc} 解码): {}", p.display());
     }
-    Some(iotprobe_core::dbc::parse(&text))
+    let d = Arc::new(iotprobe_core::dbc::parse(&text));
+    if let Ok(mut c) = cache.lock() {
+        c.insert(p.clone(), (mtime, len, d.clone()));
+    }
+    Some(d)
 }
 
 /// DBC 协议库条目
@@ -2686,7 +2903,8 @@ const GUIDE: &str = r#"═══════════════════
 
 【协议库】
  · 内置协议在「配置中心 → 协议解析」的 CAN DBC 协议库,可勾选多个同时解码
- · 加载 CAN 数据后自动匹配最优 DBC;也可手动「⚡ 自动匹配」
+ · 加载 CAN 数据后自动匹配 DBC(命中的全部启用,多协议并用);配置中心「🔍 扫描本机」
+   可把散落的 .dbc 收进列表(不复制文件),「⟳ 重扫」识别 protocols/ 新增的 DBC(不用重启)
  · 想加自己的协议:把 .dbc 文件放进 protocols/ 目录(与 exe 同级)重启即可,
    或在协议库点「＋导入 DBC…」;GBK 编码(含中文/℃)的 DBC 自动兼容
 
@@ -2723,13 +2941,22 @@ const GUIDE: &str = r#"═══════════════════
  · 配置中心 = 一页收拢全部配置:按功能分卡片,每张卡片上半是「当前生效状态」,下半是操作
    (数据源 / 协议解析 / 规则引擎 / 设备模拟器 / 实时接入 / 发送 / 界面与诊断)
  · 选中帧横条:一行摘要 + 「▸」展开完整字段树/hex(横向铺满,不再占右侧一整栏)
- · 底部视图 tab:帧表 / 通道统计 / 聚合 —— 同一数据的三种列表形态
+ · 悬停任意帧行:浮出该行完整摘要(每个参数一行;窄栏里摘要被截断时不必点开)
+ · 报文详情窗口:双击帧表 / 多帧行(或横条上的「详情窗口」)弹出 —— 该帧全部参数逐行列出:
+   物理值 / 单位 / 枚举 / 原始值 / 位布局 / 较上一条同 ID 报文的变化;「跟随选中」点哪行看哪行,
+   「上一条 / 下一条」在同 ID 报文间跳转,「复制」导出为文本;悬停参数行 = hex 里高亮它占的字节
+ · 视图区 tab:帧表 / 通道统计 / 聚合 / 多帧 —— 同一数据的多角度(多帧 = J1939 TP 重组后的完整报文)
+ · 同屏分屏:视图区移到右侧与曲线并排(曲线在左,拖动分隔条改宽度);双视图:视图区内再分两栏,
+   两栏各选视图类型,两栏帧表的过滤条件互相独立(如上栏看 bcp、下栏看 ccs)
+ · 多帧报文(BCP/BRM/BCS 等 >8B)重组后作为正式报文出现在帧表:摘要带报文名和「多帧重组」标记,
+   可直接按 id: / pgn: / 报文名过滤,点行即看字段树与 hex;「多帧」视图沿用本栏过滤条件,点行同样联动选中
  · 顶栏「分析工具」菜单:异常事件 / 未知协议试探 / 规则任务 / 储能拓扑(展示类,按需弹窗;已打开数在菜单名)
  · 状态栏「N 异常」红色可点,直达事件列表
  · 顶栏「📤 发送」是唯一主动操作入口,独立窗口 + 默认锁定 —— 与查看分析完全隔离
 
 【帧详情】
  · 点击帧(曲线/帧表)后图下方出现横条;「▸」展开字段树 + hex
+ · 双击任意帧行:打开「报文详情」窗口,逐行看该帧的全部参数(参数多时比横条清楚;可对比上一条同 ID 报文)
  · 字段左侧圆点:实心=已上图,点一下加/删曲线;点字段名=选中查看
 
 【回放与模拟】
@@ -2817,6 +3044,103 @@ fn dbc_library_load() -> Vec<DbcLibEntry> {
     entries
 }
 
+/// 浅层遍历目录收集 .dbc(限深;跳过构建/版本控制/备份/示例等噪声目录)
+fn dbc_walk_dir(root: &std::path::Path, depth: u8, out: &mut Vec<PathBuf>, seen_dirs: &mut HashSet<PathBuf>) {
+    if depth == 0 || !seen_dirs.insert(root.to_path_buf()) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let skip = p
+                .file_name()
+                .map(|n| {
+                    let s = n.to_string_lossy().to_lowercase();
+                    matches!(
+                        s.as_str(),
+                        "target" | ".git" | "node_modules" | "dist" | "guitest" | "protocols-backup"
+                            | "backup" | "examples" | "doc" | "docs" | "update" | "samples"
+                    ) || s.starts_with('.') || s.starts_with("scratch")
+                })
+                .unwrap_or(true);
+            if !skip {
+                dbc_walk_dir(&p, depth - 1, out, seen_dirs);
+            }
+        } else if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("dbc")).unwrap_or(false) {
+            out.push(p);
+        }
+    }
+}
+
+/// DBC 内容指纹:(长度, 内容哈希)——本机扫描去重用
+fn dbc_content_key(p: &std::path::Path) -> Option<(u64, u64)> {
+    use std::hash::{Hash, Hasher};
+    let b = std::fs::read(p).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    Some((b.len() as u64, h.finish()))
+}
+
+/// 数据集的 CAN ID 全集(报文键 → 出现帧数):自动匹配打分与命中显示共用。
+/// 整段统计而非只采样开头——很多抓包前段全是厂商私有报文,要匹配的协议报文在后段才出现。
+fn dataset_id_set(ds: &Dataset) -> HashMap<u32, u32> {
+    let mut m: HashMap<u32, u32> = HashMap::new();
+    for f in &ds.frames {
+        if let Some(raw) = ds.records.get(f.record as usize).and_then(|r| r.can_id) {
+            *m.entry(iotprobe_core::dbc::msg_key(raw & 0x1FFF_FFFF, raw & 0x8000_0000 != 0)).or_insert(0) += 1;
+        }
+    }
+    m
+}
+
+/// 数据集上对单个 DBC 打分:命中的不同 CAN ID 数、覆盖的信号定义数(对 ID 全集)
+fn dbc_score_ids(d: &iotprobe_core::dbc::Dbc, ids_map: &HashMap<u32, u32>) -> (usize, usize) {
+    let mut ids = 0usize;
+    let mut sigs = 0usize;
+    for k in d.msgs.keys() {
+        if ids_map.contains_key(k) {
+            ids += 1;
+            sigs += d.msgs.get(k).map(|m| m.sigs.len() + 1).unwrap_or(0);
+        }
+    }
+    (ids, sigs)
+}
+
+/// 数据集上对单个 DBC 打分(每次现算 ID 全集;批量打分请先 dataset_id_set 缓存)
+fn dbc_score(d: &iotprobe_core::dbc::Dbc, ds: &Dataset) -> (usize, usize) {
+    dbc_score_ids(d, &dataset_id_set(ds))
+}
+
+/// 多选自动匹配规则:命中 ≥2 个不同 ID 的候选按得分降序贪心启用(真实抓包常需多协议并用);
+/// 只有零星命中时启用命中的那个。T2:候选命中 ID 已被前面选中 DBC 全覆盖则不启用
+/// (新旧 DBC 重叠时不再一起勾上,避免量纲错乱)。输入需已按 (命中 ID, 信号数) 降序。
+/// 元组:(路径, 命中 ID 数, 命中信号数, 命中的报文键集)。
+fn dbc_match_pick(scored: &[(PathBuf, usize, usize, Vec<u32>)]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    let mut covered: HashSet<u32> = HashSet::new();
+    for threshold in [2usize, 1] {
+        let mut any = false;
+        for (p, ids, _, keys) in scored {
+            if *ids < threshold {
+                continue;
+            }
+            any = true;
+            if keys.iter().all(|k| covered.contains(k)) {
+                continue; // 命中 ID 已被先前选中 DBC 全覆盖 → 零增益,不启用
+            }
+            covered.extend(keys.iter().copied());
+            out.push(p.clone());
+        }
+        if any {
+            break;
+        }
+    }
+    out
+}
+
 impl App {
     /// 导入 DBC 到协议库:复制文件进 protocols/,自动解析摘要;同名覆盖。
     /// 返回 Ok(true)=新导入,Ok(false)=同名已存在已覆盖。
@@ -2859,7 +3183,8 @@ impl App {
         let mut merged = iotprobe_core::dbc::Dbc::default();
         for p in &self.dbc_paths {
             if let Some(d) = parse_dbc_of(&Some(p.clone())) {
-                merged.merge(d);
+                let label = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                merged.merge((*d).clone(), &label);
             }
         }
         if merged.msgs.is_empty() {
@@ -2869,29 +3194,134 @@ impl App {
         }
     }
 
-    /// 用当前数据集对库内 DBC 打分(采样前 500 帧,命中报文×信号数),返回最优项
-    fn dbc_match_best(&self, ds: &Dataset) -> Option<(usize, PathBuf)> {
-        let mut best: Option<(usize, PathBuf)> = None;
-        for e in &self.dbc_library {
-            let Some(d) = parse_dbc_of(&Some(e.path.clone())) else { continue };
-            let mut score = 0usize;
-            let mut tried = 0usize;
-            for f in &ds.frames {
-                if tried >= 500 {
-                    break;
-                }
-                let Some(raw) = ds.records.get(f.record as usize).and_then(|r| r.can_id) else { continue };
-                tried += 1;
-                let key = iotprobe_core::dbc::msg_key(raw & 0x1FFF_FFFF, raw & 0x8000_0000 != 0);
-                if let Some(m) = d.msgs.get(&key) {
-                    score += m.sigs.len() + 1;
-                }
-            }
-            if score > 0 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                best = Some((score, e.path.clone()));
+    /// 自动匹配候选 = 协议库(protocols/)+ 本机扫描的库外 DBC + 数据文件同目录/父目录浅层发现
+    /// (按规范路径与内容指纹去重,同内容只留一份)
+    fn dbc_match_candidates(&self) -> Vec<PathBuf> {
+        fn push(p: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                out.push(p);
             }
         }
-        best
+        let mut out: Vec<PathBuf> = vec![];
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for e in &self.dbc_library {
+            push(e.path.clone(), &mut out, &mut seen);
+        }
+        for p in &self.dbc_ext_paths {
+            if p.exists() {
+                push(p.clone(), &mut out, &mut seen);
+            }
+        }
+        // 数据文件同目录与父目录的 .dbc:跟着日志一起拿到的协议文件几乎就是要用的
+        let mut found: Vec<PathBuf> = vec![];
+        let mut seen_dirs = HashSet::new();
+        for f in &self.last_files {
+            if let Some(d) = f.parent() {
+                dbc_walk_dir(d, 2, &mut found, &mut seen_dirs);
+                // 父目录给 2 层:protocols/dbc 这类子目录里的 DBC 也要够到(如 test\..\protocols\x.dbc)
+                if let Some(pp) = d.parent() {
+                    dbc_walk_dir(pp, 2, &mut found, &mut seen_dirs);
+                }
+            }
+        }
+        let lib_keys: HashSet<(u64, u64)> = out.iter().filter_map(|p| dbc_content_key(p)).collect();
+        for p in found {
+            if let Some(k) = dbc_content_key(&p) {
+                if lib_keys.contains(&k) {
+                    continue;
+                }
+            }
+            push(p, &mut out, &mut seen);
+        }
+        out
+    }
+
+    /// 对候选 DBC 逐一打分(对当前数据的 CAN ID 全集:命中不同 ID 数、覆盖信号定义数),按命中降序
+    fn dbc_match_all(&self, ids_map: &HashMap<u32, u32>) -> Vec<(PathBuf, usize, usize, Vec<u32>)> {
+        let mut scored: Vec<(PathBuf, usize, usize, Vec<u32>)> = self
+            .dbc_match_candidates()
+            .into_iter()
+            .filter_map(|p| {
+                let d = parse_dbc_of(&Some(p.clone()))?;
+                let (ids, sigs) = dbc_score_ids(&d, ids_map);
+                // T2:带上命中的报文键集,供自动匹配去重叠
+                let keys: Vec<u32> = d.msgs.keys().filter(|k| ids_map.contains_key(k)).copied().collect();
+                Some((p, ids, sigs, keys))
+            })
+            .collect();
+        scored.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        scored
+    }
+
+    /// 扫描本机常见位置找 .dbc(exe 目录及上级、已加载日志同目录及上级、下载/文档/桌面;限深,
+    /// 内容去重,不复制文件):发现的加入「外部」列表并缓存命中数,返回状态栏说明文字
+    fn dbc_scan_machine(&mut self) -> String {
+        let mut found: Vec<PathBuf> = vec![];
+        let mut seen_dirs = HashSet::new();
+        let mut roots: Vec<(PathBuf, u8)> = vec![];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(d) = exe.parent() {
+                roots.push((d.to_path_buf(), 3));
+                if let Some(pp) = d.parent() {
+                    roots.push((pp.to_path_buf(), 2));
+                    // 上两级也要:protocols/dbc 这类子目录里的 DBC 才够得到
+                    if let Some(g) = pp.parent() {
+                        roots.push((g.to_path_buf(), 2));
+                    }
+                }
+            }
+        }
+        for f in &self.last_files {
+            if let Some(d) = f.parent() {
+                roots.push((d.to_path_buf(), 2));
+                if let Some(pp) = d.parent() {
+                    roots.push((pp.to_path_buf(), 1));
+                }
+            }
+        }
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        if let Some(h) = home {
+            let h = PathBuf::from(h);
+            for (name, depth) in [("Downloads", 2u8), ("Documents", 2), ("Desktop", 2)] {
+                roots.push((h.join(name), depth));
+            }
+        }
+        for (r, depth) in &roots {
+            dbc_walk_dir(r, *depth, &mut found, &mut seen_dirs);
+        }
+        let lib_keys: HashSet<(u64, u64)> = self
+            .dbc_library
+            .iter()
+            .filter_map(|e| dbc_content_key(&e.path))
+            .collect();
+        let mut added = 0usize;
+        let mut hit_some = 0usize;
+        let mut seen_keys: HashSet<(u64, u64)> = HashSet::new();
+        for p in found {
+            let Some(k) = dbc_content_key(&p) else { continue };
+            if lib_keys.contains(&k) || !seen_keys.insert(k) || self.dbc_ext_paths.contains(&p) {
+                continue;
+            }
+            if !self.ds_ids.is_empty() {
+                if let Some(d) = parse_dbc_of(&Some(p.clone())) {
+                    let (ids, sigs) = dbc_score_ids(&d, &self.ds_ids);
+                    if ids > 0 {
+                        self.dbc_hits.insert(p.clone(), (ids, sigs));
+                        hit_some += 1;
+                    }
+                }
+            }
+            self.dbc_ext_paths.push(p);
+            added += 1;
+        }
+        if added == 0 {
+            "本机扫描完成:没有发现新的 DBC(已知位置都已在协议库里)".into()
+        } else {
+            format!(
+                "本机扫描完成:新发现 {added} 个 DBC(其中 {hit_some} 个与当前数据命中;文件留在原处不复制,勾选启用或点「⚡ 自动匹配」)"
+            )
+        }
     }
 
     /// 报文键 → DBC 名归属表(侧栏分节用;启用集变化/加载数据后重建)
@@ -2904,19 +3334,21 @@ impl App {
                 self.dbc_attr.entry(*k).or_insert_with(|| name.clone());
             }
         }
+        self.rebuild_sig_comments();
     }
 
     /// 当前启用 DBC 对该数据集的命中数(换文件时判断是否需要换协议)
-    fn dbc_paths_hits(&self, ds: &Dataset) -> usize {
+    fn dbc_paths_hits(&self) -> usize {
+        // 与自动匹配同口径:对当前数据的 CAN ID 全集(整段)统计;ID 全集未就绪时返回非 0 不触发换协议
+        if self.ds_ids.is_empty() {
+            return usize::MAX;
+        }
         let mut hits = 0usize;
         for p in self.active_dbc_paths() {
             let Some(d) = parse_dbc_of(&Some(p)) else { continue };
-            for f in ds.frames.iter().take(500) {
-                if let Some(raw) = ds.records.get(f.record as usize).and_then(|r| r.can_id) {
-                    let key = iotprobe_core::dbc::msg_key(raw & 0x1FFF_FFFF, raw & 0x8000_0000 != 0);
-                    if d.msgs.contains_key(&key) {
-                        hits += 1;
-                    }
+            for k in d.msgs.keys() {
+                if self.ds_ids.contains_key(k) {
+                    hits += 1;
                 }
             }
         }
@@ -2932,6 +3364,150 @@ impl App {
         } else {
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod dbc_match_tests {
+    use super::*;
+
+    fn mini_dbc(ids: &[(u32, usize)]) -> iotprobe_core::dbc::Dbc {
+        let mut d = iotprobe_core::dbc::Dbc::default();
+        for (id, nsig) in ids {
+            let mut m = iotprobe_core::dbc::MsgDef {
+                name: format!("M{id:X}"),
+                dlc: 8,
+                ext: false,
+                cycle_ms: None,
+                sigs: vec![],
+                comment: String::new(),
+            };
+            for i in 0..*nsig {
+                m.sigs.push(iotprobe_core::dbc::SigDef {
+                    name: format!("s{i}"),
+                    start: (i * 8) as u16,
+                    len: 8,
+                    le: true,
+                    signed: false,
+                    factor: 1.0,
+                    offset: 0.0,
+                    unit: String::new(),
+                    mux: None,
+                    mux_ranges: vec![],
+                    is_mux_sel: false,
+                    float: None,
+                    comment: String::new(),
+                });
+            }
+            d.msgs.insert(iotprobe_core::dbc::msg_key(*id, false), m);
+        }
+        d
+    }
+
+    fn mini_ds(ids: &[u32]) -> Dataset {
+        let mut ds = Dataset {
+            name: "t".into(),
+            epoch_ns: None,
+            records: vec![],
+            frames: vec![],
+            decoded: vec![],
+            signals: vec![],
+            events: vec![],
+            tp_msgs: vec![],
+            channels: vec![],
+            strings: Default::default(),
+            warnings: vec![],
+            decode_ctx: Default::default(),
+        };
+        for (i, id) in ids.iter().enumerate() {
+            ds.records.push(iotprobe_core::model::Record {
+                t_ns: i as u64 * 1000,
+                ts_src: iotprobe_core::model::TsSrc::Sw,
+                dir: iotprobe_core::model::Dir::Rx,
+                source: 0,
+                channel: 0,
+                proto: iotprobe_core::model::Proto::Can,
+                gap_n: 0,
+                can_id: Some(*id),
+                data: vec![0u8; 8].into(),
+            });
+            ds.frames.push(iotprobe_core::model::Frame {
+                record: i as u32,
+                off: 0,
+                len: 8,
+                t_ns: i as u64 * 1000,
+                ts_src: iotprobe_core::model::TsSrc::Sw,
+                dir: iotprobe_core::model::Dir::Rx,
+                source: 0,
+                channel: 0,
+                proto: iotprobe_core::model::Proto::Can,
+                seq: 0,
+                gap_n: 0,
+                summary: String::new(),
+            });
+        }
+        ds
+    }
+
+    #[test]
+    fn dbc_score_counts_distinct_ids_and_sigs() {
+        let d = mini_dbc(&[(0x100, 3), (0x200, 2)]);
+        let ds = mini_ds(&[0x100, 0x100, 0x200, 0x300, 0x100]);
+        let idset = dataset_id_set(&ds);
+        assert_eq!(idset.get(&iotprobe_core::dbc::msg_key(0x100, false)), Some(&3));
+        assert_eq!(idset.get(&iotprobe_core::dbc::msg_key(0x300, false)), Some(&1));
+        let (ids, sigs) = dbc_score_ids(&d, &idset);
+        assert_eq!(ids, 2);
+        assert_eq!(sigs, 7); // (3+1)+(2+1),重复命中的 0x100 只计一次
+        // 薄壳(现算全集)与缓存版一致
+        assert_eq!(dbc_score(&d, &ds), (ids, sigs));
+    }
+
+    #[test]
+    fn match_pick_enables_all_with_two_or_more_ids() {
+        let mk = |n: &str, ids: usize, sigs: usize, keys: &[u32]| (PathBuf::from(n), ids, sigs, keys.to_vec());
+        let scored = vec![mk("a", 5, 20, &[1, 2, 3, 4, 5]), mk("b", 2, 4, &[6, 7]), mk("c", 0, 0, &[])];
+        assert_eq!(dbc_match_pick(&scored), vec![PathBuf::from("a"), PathBuf::from("b")]);
+        // 只有零星命中:命中 1 个 ID 的也启用
+        let scored = vec![mk("a", 1, 3, &[1]), mk("c", 0, 0, &[])];
+        assert_eq!(dbc_match_pick(&scored), vec![PathBuf::from("a")]);
+        // 全零:什么都不启用
+        assert!(dbc_match_pick(&[mk("c", 0, 0, &[])]).is_empty());
+    }
+
+    #[test]
+    fn match_pick_dedups_overlapping_dbcs() {
+        // T2:新旧 DBC 命中 ID 全重叠 → 只启用得分高的,不再一起勾上
+        let mk = |n: &str, ids: usize, sigs: usize, keys: &[u32]| (PathBuf::from(n), ids, sigs, keys.to_vec());
+        let scored = vec![mk("new", 4, 1767, &[1, 2, 3, 4]), mk("old", 4, 82, &[1, 2, 3, 4])];
+        assert_eq!(dbc_match_pick(&scored), vec![PathBuf::from("new")]);
+        // 部分重叠:候选还有新 ID → 仍启用(多协议并用)
+        let scored = vec![mk("a", 4, 40, &[1, 2, 3, 4]), mk("b", 3, 10, &[3, 4, 5])];
+        assert_eq!(dbc_match_pick(&scored), vec![PathBuf::from("a"), PathBuf::from("b")]);
+        // 顺序反转(旧在前)同样去重叠:先选优先
+        let scored = vec![mk("old", 4, 82, &[1, 2, 3, 4]), mk("new", 4, 1767, &[1, 2, 3, 4])];
+        assert_eq!(dbc_match_pick(&scored), vec![PathBuf::from("old")]);
+    }
+
+    #[test]
+    fn walker_finds_dbc_and_skips_noise_dirs() {
+        let root = std::env::temp_dir().join(format!("iotprobe_dbcwalk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join("a.dbc"), "BO_ 100 A: 8 X").unwrap();
+        std::fs::write(root.join("sub").join("b.dbc"), "BO_ 200 B: 8 X").unwrap();
+        std::fs::write(root.join("sub").join("note.txt"), "x").unwrap();
+        std::fs::write(root.join("target").join("c.dbc"), "BO_ 300 C: 8 X").unwrap();
+        std::fs::write(root.join(".hidden").join("d.dbc"), "BO_ 400 D: 8 X").unwrap();
+        let mut out = vec![];
+        let mut seen = HashSet::new();
+        dbc_walk_dir(&root, 3, &mut out, &mut seen);
+        let mut names: Vec<String> = out.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.dbc", "b.dbc"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -3254,7 +3830,22 @@ impl eframe::App for App {
                                 .color(dim(ui)),
                         );
                         // 异常数:可点击直达事件窗(有异常时红色醒目)
-                        let ev_n = ds.events.len();
+                        // 异常数不含 Info 提示(与拓扑 / 导出 / 批处理的口径一致);
+                        // TP 重组完成等提示单独计数,免得一次正常抓包满屏「异常」
+                        let ev_n = ds.events.iter().filter(|e| e.kind != iotprobe_core::model::EventKind::Info).count();
+                        let info_n = ds.events.len() - ev_n;
+                        if info_n > 0 {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(format!("{info_n} 提示")).size(10.5).color(dim(ui)))
+                                        .frame(false),
+                                )
+                                .on_hover_text("信息类事件(如 TP 多帧重组完成),非异常;点击打开事件列表")
+                                .clicked()
+                            {
+                                self.show_events = true;
+                            }
+                        }
                         let ev_btn = egui::Button::new(
                             egui::RichText::new(format!("{ev_n} 异常"))
                                 .size(10.5)
@@ -3331,87 +3922,52 @@ impl eframe::App for App {
             });
             self.help_open = open;
         }
-
-        // ---------- 底部帧表(仅工作台页) ----------
-        if self.page == 0 {
-            egui::TopBottomPanel::bottom("table")
+        // ---------- 报文详情窗口:某一帧的全部参数(双击帧表 / 多帧行打开) ----------
+        if self.detail_open {
+            if self.detail_follow && self.sel.is_some() {
+                self.detail_frame = self.sel;
+            }
+            let mut open = true;
+            let show = self.detail_frame;
+            let title = match show {
+                Some(fi) => format!("报文详情  #{fi}{}", if self.detail_follow { "  (跟随选中)" } else { "" }),
+                None => "报文详情".to_string(),
+            };
+            egui::Window::new(title)
+                .id(egui::Id::new("msg_detail_win"))
+                .open(&mut open)
+                .default_width(920.0)
+                .default_height(560.0)
                 .resizable(true)
-                .default_height(280.0)
-                .min_height(120.0)
+                .collapsible(false)
                 .show(ctx, |ui| {
-                    let ds = self.ds.clone();
-                    // 底部视图 tab:帧表 / 通道统计 / 聚合(同一数据的三种列表形态)
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.bottom_view, 0, "帧表");
-                        ui.selectable_value(&mut self.bottom_view, 1, "通道");
-                        ui.selectable_value(&mut self.bottom_view, 2, "聚合");
-                        ui.separator();
-                    });
-                    if self.bottom_view == 1 {
-                        if let Some(ds) = &ds {
-                            views::channels_panel(ui, ds);
+                    match show {
+                        Some(fi) => self.msg_detail(ui, fi),
+                        None => {
+                            ui.label(egui::RichText::new("先在帧表或曲线里选中一帧(双击帧行可直接打开)").color(dim(ui)));
                         }
-                        return;
-                    }
-                    if self.bottom_view == 2 {
-                        self.agg_tab(ui);
-                        return;
-                    }
-                    if let Some(ds) = &ds {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("帧 {} / {}", self.shown.len(), ds.frames.len()))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(140, 148, 160)),
-                            );
-                            // 过滤框(自顶栏移入,作用于帧表)
-                            let mut f = self.filter.clone();
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut f)
-                                    .hint_text("过滤:文本/协议/通道…")
-                                    .desired_width(180.0)
-                                    .font(egui::TextStyle::Small),
-                            );
-                            if resp.changed() {
-                                self.filter = f;
-                                self.rebuild_shown();
-                            }
-                            if self.sel.is_some() {
-                                if ui.button("跳到选中帧").clicked() {
-                                    self.want_scroll = self.sel;
-                                }
-                            }
-                        });
-                        let mut sel = self.sel;
-                        let mut want = self.want_scroll.take();
-                        let mut out_filter: Option<String> = None;
-                        let mut hover_frame: Option<u32> = None;
-                        let sort_before = self.sort;
-                        views::frame_table(ui, ds, &self.shown, sel, &mut sel, &mut want, &mut self.sort, &mut out_filter, &mut hover_frame);
-                        self.hover_frame = hover_frame;
-                        if sel != self.sel {
-                            self.sel = sel;
-                            self.sel_path.clear();
-                            self.sync_plot_cursor();
-                        }
-                        self.want_scroll = want;
-                        if self.sort != sort_before {
-                            self.rebuild_shown();
-                        }
-                        if let Some(tok) = out_filter.take() {
-                            self.filter = tok.clone();
-                            self.rebuild_shown();
-                            self.status = format!("已过滤: {tok}(右键帧可快速过滤)");
-                        }
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                egui::RichText::new("打开日志文件开始分析(hex 日志 / candump / pcap / pcapng)")
-                                    .color(dim(ui)),
-                            );
-                        });
                     }
                 });
+            self.detail_open = open;
+        }
+
+        // ---------- 视图区(仅工作台页):帧表 / 通道 / 聚合 / 多帧;支持同屏分屏 ----------
+        if self.page == 0 {
+            if self.split_lr {
+                // 同屏分屏:曲线留在中央,视图区靠右占满高度(分隔条可拖动改宽度)
+                egui::SidePanel::right("views_side")
+                    .resizable(true)
+                    // 默认占可用宽度 45%(夹在 560~760):窄屏不挤掉曲线区,宽屏摘要看得全;分隔条可拖动
+                    .default_width((ctx.available_rect().width() * 0.45).clamp(560.0, 760.0))
+                    .width_range(300.0..=1600.0)
+                    .show(ctx, |ui| self.views_panel(ui));
+            } else {
+                egui::TopBottomPanel::bottom("table")
+                    .resizable(true)
+                    .default_height(280.0)
+                    .min_height(120.0)
+                    .show(ctx, |ui| self.views_panel(ui));
+            }
         }
 
         // ---------- 中央区:工作台=时序图;配置中心=整页卡片 ----------
@@ -3442,7 +3998,7 @@ impl eframe::App for App {
                         self.open_files();
                     }
                     ui.add_space(10.0);
-                    step(ui, "②", "自动匹配协议", "内置多个 DBC,CAN 数据自动选最优;也可在「配置中心 → 协议解析」手动勾选");
+                    step(ui, "②", "自动匹配协议", "加载即自动匹配(命中的 DBC 全部启用);「🔍 扫描本机」可发现散落的 .dbc,也可手动勾选");
                     if ui.button("⚙ 打开配置中心…").clicked() {
                         self.page = 1;
                     }
@@ -3597,15 +4153,22 @@ impl eframe::App for App {
                                     .color(txt(ui)),
                             );
                         });
+                    let mut open_detail = false;
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("取消选中").clicked() {
                             self.sel = None;
                             self.sel_path.clear();
                         }
+                        if ui.small_button("详情窗口").on_hover_text("在独立窗口里看这一帧的全部参数(双击任意帧行同样可打开)").clicked() {
+                            open_detail = true;
+                        }
                         if !self.sel_expanded && ui.small_button("展开字段").clicked() {
                             self.sel_expanded = true;
                         }
                     });
+                    if open_detail {
+                        self.open_detail(fi);
+                    }
                 });
                 if self.sel_expanded {
                     let dec = self.resolve_decoded(fi);
@@ -3624,7 +4187,464 @@ impl eframe::App for App {
     }
 }
 
+/// 「报文详情」窗口里的一行参数
+struct DetailRow {
+    /// 字段树层级(非 DBC 帧回退为字段树展示时用)
+    depth: usize,
+    name: String,
+    val: String,
+    unit: String,
+    raw: String,
+    layout: String,
+    /// 较上一条同 ID 报文:"旧值 → 新值"(无变化 / 无上一条 = None)
+    diff: Option<String>,
+    /// 该参数占用的字节区间(起始字节, 字节数),用于 hex 高亮
+    bytes: Option<(usize, usize)>,
+    /// 可加 / 删曲线的信号裸名
+    plot: Option<String>,
+    /// T5:CM_ 注释(中文名/说明;无注释为空)
+    comment: String,
+}
+
+/// 详情窗口用:第 j 帧若与给定 CAN ID + 长度相同,返回其数据切片(非 CAN 帧恒为 None)。
+/// T4:同 ID 不同 DLC(生命帧/参数命令)不算"同一条报文",跳转/对比不串台。
+fn frame_data_of<'a>(ds: &'a iotprobe_core::model::Dataset, j: usize, cid: Option<u32>, want_len: u32) -> Option<&'a [u8]> {
+    let cid = cid?;
+    let f = ds.frames.get(j)?;
+    let r = ds.records.get(f.record as usize)?;
+    let e = (f.off + f.len) as usize;
+    (r.can_id == Some(cid) && f.len == want_len && e <= r.data.len()).then(|| &r.data[f.off as usize..e])
+}
+
+/// T6:信号树渲染项 —— 普通信号行,或 mux 选择器值的二级组头(可折叠)
+enum SigTreeItem {
+    Row(usize),
+    MuxHdr { value: u64, count: usize, closed: bool, key: String, sel: String },
+}
+
+/// T5:按信号键查 DBC 中文注释。键形如 "CAN 0x86511FDx·P44_…" 或带长度后缀 "CAN 0x860FF11x/4·ParamId"。
+/// 同 ID 多 DLC 时遍历全部定义(主+alts)取首个非空注释。
+fn lookup_sig_comment(dbc: &iotprobe_core::dbc::Dbc, key: &str) -> Option<String> {
+    let (g, name) = key.split_once('·')?;
+    let idpart = g.strip_prefix("CAN ")?;
+    let idpart = idpart.split('/').next().unwrap_or(idpart);
+    let (hex, ext) = match idpart.strip_suffix('x') {
+        Some(h) => (h.trim_start_matches("0x"), true),
+        None => (idpart.trim_start_matches("0x"), false),
+    };
+    let id = u32::from_str_radix(hex, 16).ok()?;
+    let k = iotprobe_core::dbc::msg_key(id, ext);
+    for m in dbc.defs(k) {
+        if let Some(s) = m.sigs.iter().find(|s| s.name == name) {
+            if !s.comment.is_empty() {
+                return Some(s.comment.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 详情窗口用:把字段树摊平成逐行参数(非 DBC 帧的回退展示)
+fn detail_rows_tree(fields: &[iotprobe_core::model::Field], depth: usize, st: &iotprobe_core::model::Strings, out: &mut Vec<DetailRow>) {
+    for fld in fields {
+        let name = st.get(fld.name).to_string();
+        let bare = crate::views::bare_sig_name(&name);
+        let val = match &fld.val {
+            iotprobe_core::model::Value::Hex(b) if b.len() > 16 => {
+                format!("{}B [{} …]", b.len(), b.iter().take(8).map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" "))
+            }
+            v => v.display(),
+        };
+        out.push(DetailRow {
+            depth,
+            name,
+            val,
+            unit: fld.unit.map(|u| st.get(u).to_string()).unwrap_or_default(),
+            raw: String::new(),
+            layout: String::new(),
+            diff: None,
+            bytes: (fld.len > 0).then_some((fld.start as usize, fld.len as usize)),
+            plot: fld.plot.then_some(bare),
+            comment: String::new(),
+        });
+        detail_rows_tree(&fld.children, depth + 1, st, out);
+    }
+}
+
 impl App {
+    /// 打开「报文详情」窗口看某一帧的全部参数(双击帧表 / 多帧行,或选中帧横条的「详情窗口」)
+    fn open_detail(&mut self, fi: u32) {
+        self.detail_open = true;
+        self.nav_detail(fi);
+    }
+
+    /// 报文详情窗口导航:窗口内容 / 帧表选中 / 曲线光标三者联动
+    fn nav_detail(&mut self, fi: u32) {
+        self.detail_frame = Some(fi);
+        self.sel = Some(fi);
+        self.sel_path.clear();
+        self.want_scroll = Some(fi);
+        self.sync_plot_cursor();
+    }
+
+    /// 报文详情窗口:一帧的全部参数逐行列出 —— 物理值 / 单位 / 枚举 / 原始值 / 位布局 / 较上一条同 ID 报文的变化。
+    /// DBC 命中的帧按 DBC 信号定义列出;其余(Modbus / IEC104 / 自定义 / CANopen …)回退为字段树逐项列出。
+    fn msg_detail(&mut self, ui: &mut Ui, fi: u32) {
+        let Some(ds) = self.ds.clone() else { return };
+        let Some(f) = ds.frames.get(fi as usize) else {
+            ui.label(egui::RichText::new("(该帧已不存在:数据重新加载后请重新双击某一帧)").color(dim(ui)));
+            return;
+        };
+        let Some(rec) = ds.records.get(f.record as usize) else { return };
+        let end = (f.off + f.len) as usize;
+        if end > rec.data.len() {
+            return;
+        }
+        let data = &rec.data[f.off as usize..end];
+        let can_id = rec.can_id;
+        let ext = can_id.map(|c| c & 0x8000_0000 != 0).unwrap_or(false);
+        let id_str = match can_id {
+            Some(c) if ext => format!("0x{:X}x", c & 0x1FFF_FFFF),
+            Some(c) => format!("0x{:X}", c & 0x1FFF_FFFF),
+            None => "-".to_string(),
+        };
+        // 上一条 / 下一条同 ID 报文(按数据集 + 帧号缓存,长日志里不必每帧重扫)
+        let ds_key = Arc::as_ptr(&ds) as usize;
+        let (prev_fi, next_fi) = if self.detail_nav.0 == ds_key && self.detail_nav.1 == fi {
+            (self.detail_nav.2, self.detail_nav.3)
+        } else {
+            let pv = (0..fi as usize).rev().find(|&j| frame_data_of(&ds, j, can_id, f.len).is_some()).map(|j| j as u32);
+            let nx = ((fi as usize + 1)..ds.frames.len()).find(|&j| frame_data_of(&ds, j, can_id, f.len).is_some()).map(|j| j as u32);
+            self.detail_nav = (ds_key, fi, pv, nx);
+            (pv, nx)
+        };
+        let prev_data = prev_fi.and_then(|p| frame_data_of(&ds, p as usize, can_id, f.len));
+        // 较上一条同 ID 报文有变化的字节
+        let changed: HashSet<usize> = prev_data
+            .map(|pd| data.iter().enumerate().filter(|(i, b)| pd.get(*i) != Some(b)).map(|(i, _)| i).collect())
+            .unwrap_or_default();
+        let mut rows: Vec<DetailRow> = Vec::new();
+        let mut mname: Option<String> = None;
+        let mut mmeta: Vec<String> = Vec::new();
+        let mut byte_sigs: Vec<Vec<String>> = vec![Vec::new(); data.len()];
+        // DBC 命中:按信号定义逐项列出(物理值 / 单位 / 枚举 / 原始值 / 位布局 / 较上一条)
+        let key = can_id.map(|c| iotprobe_core::dbc::msg_key(c & 0x1FFF_FFFF, c & 0x8000_0000 != 0));
+        if let (Some(dbc), Some(k)) = (&ds.decode_ctx.dbc, key) {
+            // T4:按实际长度选定义(同 ID 多 DLC 不串台);T5:报文/信号注释进 meta 与行
+            let decoded = iotprobe_core::dbc::decode_message_exact(dbc, k, data);
+            let sigs: Vec<_> = decoded.as_ref().map(|(_, _, s)| s.clone()).unwrap_or_default();
+            if let Some((m, exact, _)) = &decoded {
+                mname = Some(m.name.clone());
+                mmeta.push(format!("DBC 报文 {} · DLC {}{}", m.name, m.dlc, m.cycle_ms.map(|c| format!(" · 标称周期 {c}ms")).unwrap_or_default()));
+                if !m.comment.is_empty() {
+                    mmeta.push(format!("说明:{}", m.comment));
+                }
+                if !exact {
+                    mmeta.push(format!("⚠ DLC≠DBC:定义 {}B / 实际 {}B,按最接近定义解码(信号序列已按长度分开)", m.dlc, data.len()));
+                }
+            }
+            let prev_vals: HashMap<String, f64> = match prev_data {
+                Some(pd) if !sigs.is_empty() => {
+                    iotprobe_core::dbc::decode_message(dbc, k, pd).into_iter().map(|(s, v, _)| (s.name.clone(), v)).collect()
+                }
+                _ => HashMap::new(),
+            };
+            for (sig, v, label) in &sigs {
+                let b0 = (if sig.le { sig.start } else { sig.start.saturating_sub(sig.len.saturating_sub(1)) } / 8) as usize;
+                let nb = ((sig.len + 7) / 8) as usize;
+                let bytes = (b0 + nb <= data.len()).then_some((b0, nb));
+                if let Some((s, n)) = bytes {
+                    for bs in byte_sigs.iter_mut().take(s + n).skip(s) {
+                        bs.push(sig.name.clone());
+                    }
+                }
+                let phys = iotprobe_core::model::Value::F(*v).display();
+                // 原始值 = (物理值 - 偏移) / 系数 取整
+                let raw = if sig.float.is_some() {
+                    "IEEE754 浮点".to_string()
+                } else if sig.factor != 0.0 {
+                    let r = ((v - sig.offset) / sig.factor).round();
+                    if r < 0.0 {
+                        format!("{r:.0}")
+                    } else {
+                        format!("0x{:X} ({r:.0})", r as u64)
+                    }
+                } else {
+                    "-".to_string()
+                };
+                rows.push(DetailRow {
+                    depth: 0,
+                    name: sig.name.clone(),
+                    val: match label {
+                        Some(l) => format!("{phys} ({l})"),
+                        None => phys,
+                    },
+                    unit: sig.unit.clone(),
+                    raw,
+                    layout: format!(
+                        "{}|{}@{}{} ({}, {})",
+                        sig.start,
+                        sig.len,
+                        if sig.le { 1 } else { 0 },
+                        if sig.signed { '-' } else { '+' },
+                        sig.factor,
+                        sig.offset
+                    ),
+                    diff: prev_vals.get(&sig.name).filter(|o| (**o - *v).abs() > 1e-9).map(|o| {
+                        format!("{} → {}", iotprobe_core::model::Value::F(*o).display(), iotprobe_core::model::Value::F(*v).display())
+                    }),
+                    bytes,
+                    plot: Some(sig.name.clone()),
+                    comment: sig.comment.clone(),
+                });
+            }
+        }
+        // 非 DBC 帧(Modbus / IEC104 / 自定义 / CANopen …):回退为字段树逐项列出
+        if mname.is_none() {
+            let dec = ds.decoded.get(fi as usize).and_then(|o| o.clone()).or_else(|| self.resolve_decoded(fi));
+            if let Some(d) = dec {
+                // T10:按需解码树自带字符串表
+                let st = d.strings.as_deref().unwrap_or(&ds.strings);
+                detail_rows_tree(&d.root, 0, st, &mut rows);
+            }
+        }
+        // J1939 / 多帧重组信息
+        if let Some(c) = can_id.filter(|_| ext) {
+            let i = c & 0x1FFF_FFFF;
+            let pf = ((i >> 16) & 0xFF) as u8;
+            let da = ((i >> 8) & 0xFF) as u8;
+            let sa = (i & 0xFF) as u8;
+            let pgn = if pf >= 0xF0 { ((pf as u32) << 8) | da as u32 } else { (pf as u32) << 8 };
+            mmeta.push(format!("PGN 0x{pgn:04X} · 优先级 {} · SA 0x{sa:02X} · DA 0x{da:02X}", (i >> 26) & 0x7));
+        }
+        if let Some(m) = ds.tp_msgs.iter().find(|m| m.frame == fi) {
+            mmeta.push(format!("多帧重组:{total}B / {nfrag} 片(J1939 TP)", total = m.total, nfrag = m.nfrag));
+            if mname.is_none() {
+                mname = Some(m.name.clone());
+            }
+        }
+        let has_name = mname.is_some();
+        let name = mname.unwrap_or_else(|| "-".to_string());
+        let dim_c = dim(ui);
+        let txt_c = txt(ui);
+        let name_col = Color32::from_rgb(150, 190, 230);
+        let warn_c = Color32::from_rgb(240, 150, 60);
+        let hex_s = data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+        // ---- 头部 ----
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("#{fi}")).monospace().size(13.0).color(Color32::from_rgb(250, 200, 90)));
+            ui.label(egui::RichText::new(iotprobe_core::timeutil::fmt_rel_ns(f.t_ns)).size(12.0).color(txt_c));
+            ui.label(egui::RichText::new(ds.channel_label(f.source, f.channel)).size(12.0).color(txt_c));
+            // 方向未知(离线抓包)时不显示「--」
+            if f.dir.label() != "--" {
+                ui.label(egui::RichText::new(f.dir.label()).size(12.0).color(txt_c));
+            }
+            ui.label(egui::RichText::new(format!("{} · {id_str} · {}B", f.proto.label(), f.len)).monospace().size(12.0).color(txt_c));
+            ui.label(egui::RichText::new(name.clone()).monospace().size(13.0).strong().color(name_col));
+        });
+        for m in &mmeta {
+            ui.label(egui::RichText::new(m).size(11.5).color(dim_c));
+        }
+        // ---- 工具条:同 ID 报文间跳转 / 跟随选中 / 复制 ----
+        let mut follow = self.detail_follow;
+        let mut nav: Option<u32> = None;
+        let mut copy_clicked = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(prev_fi.is_some(), egui::Button::new("◀ 上一条")).on_hover_text("上一条同 ID 报文").clicked() {
+                nav = prev_fi;
+            }
+            if ui.add_enabled(next_fi.is_some(), egui::Button::new("下一条 ▶")).on_hover_text("下一条同 ID 报文").clicked() {
+                nav = next_fi;
+            }
+            ui.separator();
+            ui.checkbox(&mut follow, "跟随选中").on_hover_text("勾选:点哪行看哪行;取消:窗口固定在当前帧,方便边翻帧表边对照");
+            ui.separator();
+            if ui.button("复制").on_hover_text("头部信息 + 全部参数复制为文本").clicked() {
+                copy_clicked = true;
+            }
+        });
+        self.detail_follow = follow;
+        if let Some(n) = nav {
+            self.nav_detail(n);
+        }
+        // ---- hex:橙色 = 较上一条同 ID 报文变化的字节;蓝底 = 鼠标悬停参数所占字节 ----
+        let per_line = if data.len() > 16 { 16 } else { 8 };
+        let n_lines = data.len().div_ceil(per_line).max(1);
+        let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), n_lines as f32 * 18.0 + 2.0), Sense::hover());
+        let p = ui.painter();
+        let hl = self.detail_hover;
+        let chg_bg = Color32::from_rgba_unmultiplied(235, 150, 60, 70);
+        let hl_bg = Color32::from_rgba_unmultiplied(86, 182, 224, 90);
+        for ln in 0..n_lines {
+            p.text(
+                egui::pos2(hr.left() + 2.0, hr.top() + ln as f32 * 18.0 + 9.0),
+                Align2::LEFT_CENTER,
+                format!("+{:02X}", ln * per_line),
+                FontId::monospace(10.5),
+                dim_c,
+            );
+        }
+        for (i, b) in data.iter().enumerate() {
+            let (ln, cx) = (i / per_line, i % per_line);
+            let cr = egui::Rect::from_min_size(
+                egui::pos2(hr.left() + 40.0 + cx as f32 * 24.0, hr.top() + ln as f32 * 18.0),
+                egui::vec2(22.0, 17.0),
+            );
+            if changed.contains(&i) {
+                p.rect_filled(cr, 2.0, chg_bg);
+            }
+            if hl.map(|(s, n)| i >= s && i < s + n).unwrap_or(false) {
+                p.rect_filled(cr, 2.0, hl_bg);
+            }
+            p.text(cr.center(), Align2::CENTER_CENTER, format!("{b:02X}"), FontId::monospace(12.0), txt_c);
+            let mut tip = format!("字节 {i} = 0x{b:02X}");
+            if let Some(ss) = byte_sigs.get(i).filter(|s| !s.is_empty()) {
+                tip.push_str(&format!("\n所属参数:{}", ss.join(", ")));
+            }
+            if changed.contains(&i) {
+                tip.push_str("\n较上一条同 ID 报文有变化");
+            }
+            ui.interact(cr, ui.id().with(("detail_byte", i)), Sense::hover()).on_hover_text(tip);
+        }
+        ui.label(
+            egui::RichText::new("橙色 = 较上一条同 ID 报文变化的字节 · 蓝色 = 鼠标悬停参数所占字节 · 悬停单个字节看它属于哪些参数")
+                .size(10.0)
+                .color(dim_c),
+        );
+        // 非 DBC 的 CAN 帧:提示为什么没有逐项参数
+        if !has_name && can_id.is_some() {
+            ui.label(
+                egui::RichText::new("提示:该报文 ID 不在已启用的 DBC 里,只能显示原始数据;导入对应 DBC(协议配置 → +DBC,或放进 protocols/ 目录)后即可逐项解码")
+                    .size(11.0)
+                    .color(warn_c),
+            );
+        }
+        // ---- 参数表(虚拟化;悬停某行 = hex 里高亮它占的字节) ----
+        let col_x = [20.0f32, 210.0, 348.0, 394.0, 542.0];
+        let avail_w = ui.available_width();
+        let diff_x = (avail_w - 190.0).max(704.0);
+        let (thr, _) = ui.allocate_exact_size(egui::vec2(avail_w, 18.0), Sense::hover());
+        let p = ui.painter();
+        for (i, h) in ["参数", "值", "单位", "原始值", "位布局"].iter().enumerate() {
+            p.text(egui::pos2(thr.left() + col_x[i], thr.center().y), Align2::LEFT_CENTER, *h, FontId::proportional(11.0), dim_c);
+        }
+        let diff_hdr = match prev_fi {
+            Some(pv) => format!("较上一条 #{pv}"),
+            None => "较上一条(无)".to_string(),
+        };
+        p.text(egui::pos2(thr.left() + diff_x, thr.center().y), Align2::LEFT_CENTER, diff_hdr, FontId::proportional(11.0), dim_c);
+        let active = self.frame_active_sig_names(&ds, fi);
+        let mut hover_bytes: Option<(usize, usize)> = None;
+        let mut toggled: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("detail_rows", fi))
+            .max_height(340.0)
+            .auto_shrink([false, false])
+            .show_rows(ui, 19.0, rows.len().max(1), |ui, range| {
+                for r in range {
+                    let Some(row) = rows.get(r) else {
+                        ui.label(egui::RichText::new("(没有可逐项列出的参数:该帧无 DBC 定义,字段树也为空)").size(11.5).color(dim_c));
+                        continue;
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), Sense::click());
+                    let p = ui.painter();
+                    if resp.hovered() {
+                        p.rect_filled(rect, 1.0, hover_bg(ui));
+                        hover_bytes = row.bytes;
+                    }
+                    let cy = rect.center().y;
+                    // 圆点:可绘曲线的参数(实心 = 已上图;点圆点 = 加 / 删曲线)
+                    if let Some(bare) = &row.plot {
+                        let cx = rect.left() + 7.0;
+                        if active.contains(bare) {
+                            p.circle_filled(egui::pos2(cx, cy), 3.5, Color32::from_rgb(240, 200, 90));
+                        } else {
+                            p.circle(egui::pos2(cx, cy), 3.5, Color32::TRANSPARENT, egui::Stroke::new(1.2_f32, dim_c));
+                        }
+                        if resp.clicked() && resp.interact_pointer_pos().map(|pt| pt.x < rect.left() + 17.0).unwrap_or(false) {
+                            toggled = Some(bare.clone());
+                        }
+                    }
+                    let cell = |p: &egui::Painter, x: f32, w: f32, s: &str, c: Color32| {
+                        let cr = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + x, rect.top()),
+                            egui::pos2((rect.left() + x + w).min(rect.right()), rect.bottom()),
+                        );
+                        p.with_clip_rect(cr).text(egui::pos2(rect.left() + x, cy), Align2::LEFT_CENTER, s, FontId::monospace(12.0), c);
+                    };
+                    let ind = row.depth as f32 * 14.0;
+                    // T5:参数名后附中文注释(悬停看全文)
+                    let name_disp = if row.comment.is_empty() { row.name.clone() } else { format!("{}  {}", row.name, row.comment) };
+                    cell(p, col_x[0] + ind, col_x[1] - col_x[0] - 6.0 - ind, &name_disp, name_col);
+                    cell(p, col_x[1], col_x[2] - col_x[1] - 6.0, &row.val, txt_c);
+                    cell(p, col_x[2], col_x[3] - col_x[2] - 6.0, &row.unit, dim_c);
+                    cell(p, col_x[3], col_x[4] - col_x[3] - 6.0, &row.raw, dim_c);
+                    cell(p, col_x[4], diff_x - col_x[4] - 8.0, &row.layout, dim_c);
+                    if let Some(d) = &row.diff {
+                        cell(p, diff_x, 400.0, d, warn_c);
+                    }
+                    let mut tip = format!("{} = {}", row.name, row.val);
+                    if !row.unit.is_empty() {
+                        tip.push(' ');
+                        tip.push_str(&row.unit);
+                    }
+                    if !row.comment.is_empty() {
+                        tip.push_str(&format!("\n说明:{}", row.comment));
+                    }
+                    if !row.raw.is_empty() {
+                        tip.push_str(&format!("\n原始值 {}", row.raw));
+                    }
+                    if !row.layout.is_empty() {
+                        tip.push_str(&format!("\n位布局 {}", row.layout));
+                    }
+                    if let Some((s, n)) = row.bytes {
+                        tip.push_str(&format!("\n字节 {s}..{}(从 0 计)", s + n - 1));
+                    }
+                    if row.plot.is_some() {
+                        tip.push_str("\n点左侧圆点 = 加 / 删该参数曲线");
+                    }
+                    resp.on_hover_text(tip);
+                }
+            });
+        self.detail_hover = hover_bytes;
+        if let Some(b) = toggled {
+            self.toggle_frame_signal(&ds, fi, &b);
+        }
+        if copy_clicked {
+            let mut s = format!(
+                "#{fi} {} {} {} {id_str} {}B {name}\n",
+                iotprobe_core::timeutil::fmt_rel_ns(f.t_ns),
+                ds.channel_label(f.source, f.channel),
+                f.dir.label(),
+                f.len
+            );
+            for m in &mmeta {
+                s.push_str(m);
+                s.push('\n');
+            }
+            s.push_str(&format!("数据: {hex_s}\n"));
+            for r in &rows {
+                let mut line = if r.unit.is_empty() { format!("{} = {}", r.name, r.val) } else { format!("{} = {} {}", r.name, r.val, r.unit) };
+                if !r.comment.is_empty() {
+                    line.push_str(&format!("   [{}]", r.comment));
+                }
+                if !r.raw.is_empty() {
+                    line.push_str(&format!("   [原始 {}]", r.raw));
+                }
+                if !r.layout.is_empty() {
+                    line.push_str(&format!("   [{}]", r.layout));
+                }
+                if let Some(d) = &r.diff {
+                    line.push_str(&format!("   [较上一条 {d}]"));
+                }
+                s.push_str(&line);
+                s.push('\n');
+            }
+            ui.ctx().copy_text(s);
+            self.status = "报文详情已复制到剪贴板".into();
+        }
+    }
+
     /// 回放并入当前实时会话:把所选文件重映射为目标设备的实时流量(模拟现场)
     fn start_replay_into(&mut self) {
         let Some(p) = self.live_form.replay_path.clone() else {
@@ -4142,18 +5162,41 @@ impl App {
                             to_import = Some(ps);
                         }
                     }
-                    // 自动匹配:用当前数据的 CAN ID 对库内 DBC 打分(命中报文×信号数),启用最优
+                    if ui.small_button("⟳ 重扫").on_hover_text("重新扫描 protocols/ 目录(放进去新 DBC 后不必重启)").clicked() {
+                        self.dbc_library_save();
+                        self.status = format!("协议库已重扫: {} 个 DBC(protocols/)", self.dbc_library.len());
+                    }
+                    if ui.small_button("🔍 扫描本机").on_hover_text(
+                        "浅层扫描本机常见位置找 .dbc:exe 目录及上两级(各 2~3 层)、已加载日志同目录及上级、下载/文档/桌面(2 层)。\n内容去重、不复制文件,发现项加入下方「外部」区;放新 DBC 进 protocols/ 也可用「⟳ 重扫」",
+                    ).clicked() {
+                        let msg = self.dbc_scan_machine();
+                        self.status = msg;
+                        self.save_session();
+                    }
+                    // 自动匹配:候选 = 协议库 + 本机扫描 + 日志同目录;命中的全部启用(可多协议并用)
                     if ui.small_button("⚡ 自动匹配").clicked() {
-                        let ds = self.ds.clone();
-                        if let Some(ds) = ds {
-                            if let Some((score, p)) = self.dbc_match_best(&ds) {
-                                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                                if !self.dbc_paths.contains(&p) {
-                                    self.dbc_paths.push(p);
-                                }
-                                self.status = format!("自动匹配: 启用 {name}(命中 {score} 个信号定义) —— 点「应用并重新加载」生效");
+                        if self.ds.is_some() {
+                            let scored = self.dbc_match_all(&self.ds_ids);
+                            let enabled = dbc_match_pick(&scored);
+                            if !enabled.is_empty() {
+                                let parts: Vec<String> = enabled
+                                    .iter()
+                                    .map(|p| {
+                                        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                        let (ids, sigs) = scored.iter().find(|(q, ..)| q == p).map(|(_, i, s, _)| (*i, *s)).unwrap_or((0, 0));
+                                        format!("{name}(命中 {ids} 个 ID · {sigs} 信号)")
+                                    })
+                                    .collect();
+                                self.dbc_paths = enabled;
+                                self.status = format!("自动匹配: {} —— 点「应用并重新加载」生效", parts.join(" + "));
                             } else {
-                                self.status = "自动匹配: 协议库中没有 DBC 与当前数据的 CAN ID 匹配".into();
+                                match scored.iter().find(|(_, ids, _, _)| *ids > 0) {
+                                    Some((p, ids, sigs, _)) => {
+                                        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                        self.status = format!("自动匹配: 最接近的 {name} 只命中 {ids} 个 ID/{sigs} 信号(低于启用阈值),未改启用集");
+                                    }
+                                    None => self.status = "自动匹配: 本机没有 DBC 与当前数据的 CAN ID 匹配(可导入或放 protocols/)".into(),
+                                }
                             }
                         } else {
                             self.status = "请先加载数据再自动匹配".into();
@@ -4187,11 +5230,11 @@ impl App {
                                 self.auto_match_done = true; // 手动选择优先,本次数据不再自动换
                                 self.status = "DBC 启用集已变,点「应用并重新加载」生效".into();
                             }
-                            ui.label(
-                                egui::RichText::new(format!("{} 报文", entry.msgs))
-                                    .size(10.0)
-                                    .color(dim(ui)),
-                            );
+                            let hit_s = match self.dbc_hits.get(&entry.path) {
+                                Some((ids, sigs)) => format!("{} 报文 · 命中 {ids} ID/{sigs} 信号", entry.msgs),
+                                None => format!("{} 报文", entry.msgs),
+                            };
+                            ui.label(egui::RichText::new(hit_s).size(10.0).color(dim(ui)));
                             if entry.conflict {
                                 ui.label(egui::RichText::new("⚠ID冲突").size(10.0).color(Color32::from_rgb(235, 170, 80)));
                             }
@@ -4200,6 +5243,42 @@ impl App {
                                 self.dbc_library_remove = Some(entry.path.clone());
                             }
                         });
+                    }
+                    // 本机扫描发现的库外 DBC(路径不复制;✕ 只移出列表,不删文件)
+                    let exts = self.dbc_ext_paths.clone();
+                    let mut ext_del: Option<PathBuf> = None;
+                    for p in &exts {
+                        if self.dbc_library.iter().any(|e| &e.path == p) {
+                            continue;
+                        }
+                        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let mut on = self.dbc_paths.contains(p);
+                        ui.horizontal(|ui| {
+                            if !p.exists() {
+                                ui.label(egui::RichText::new("⚠不存在").size(10.0).color(Color32::from_rgb(235, 170, 80)));
+                            }
+                            if ui.checkbox(&mut on, format!("🌐 {name}")).changed() {
+                                if on {
+                                    self.dbc_paths.push(p.clone());
+                                } else {
+                                    self.dbc_paths.retain(|x| x != p);
+                                }
+                                self.auto_match_done = true; // 手动选择优先,本次数据不再自动换
+                                self.status = "DBC 启用集已变,点「应用并重新加载」生效".into();
+                            }
+                            if let Some((ids, sigs)) = self.dbc_hits.get(p) {
+                                ui.label(egui::RichText::new(format!("命中 {ids} ID/{sigs} 信号")).size(10.0).color(dim(ui)));
+                            }
+                            if ui.small_button("✕").on_hover_text("只从列表移除(文件保留在原处)").clicked() {
+                                ext_del = Some(p.clone());
+                            }
+                        });
+                    }
+                    if let Some(p) = ext_del {
+                        self.dbc_ext_paths.retain(|x| *x != p);
+                        self.dbc_paths.retain(|x| *x != p);
+                        self.status = "已从列表移除(文件保留在原处)".into();
+                        self.save_session();
                     }
                     if let Some(p) = self.dbc_library_remove.take() {
                         self.dbc_library.retain(|e| e.path != p);
@@ -4974,6 +6053,324 @@ impl App {
 
     /// 绑定编辑器(简化:直接改 YAML 文本 + 应用,同时满足改阈值/改名/删设备)
     /// 完整表单化编辑留待 GUI 打磨;YAML 直改对工程师用户反而最快。
+    /// 视图区:顶部选视图类型与分屏方式,下方按设置排布一或两个视图
+    fn views_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if self.split {
+                ui.label(egui::RichText::new(if self.split_lr { "上栏" } else { "左栏" }).size(11.0).color(dim(ui)));
+            }
+            Self::view_tabs(ui, &mut self.bottom_view);
+            ui.separator();
+            // 同屏分屏:视图区与曲线并排(左右);双视图:视图区内再分两栏
+            if ui.checkbox(&mut self.split_lr, "同屏分屏").changed() {
+                self.save_session();
+            }
+            if ui.checkbox(&mut self.split, "双视图").changed() {
+                self.save_session();
+            }
+            if self.split {
+                ui.separator();
+                ui.label(egui::RichText::new(if self.split_lr { "下栏" } else { "右栏" }).size(11.0).color(dim(ui)));
+                Self::view_tabs(ui, &mut self.bottom_view2);
+            }
+        });
+        let (v1, v2) = (self.bottom_view, self.bottom_view2);
+        if self.split {
+            if self.split_lr {
+                // 右侧栏宽度有限:上下两栏各占一半高度
+                let half = ui.available_height() * 0.5;
+                ui.vertical(|ui| {
+                    ui.set_max_height(half);
+                    self.bottom_pane(ui, v1, false);
+                });
+                ui.separator();
+                self.bottom_pane(ui, v2, true);
+            } else {
+                ui.columns(2, |cols| {
+                    self.bottom_pane(&mut cols[0], v1, false);
+                    self.bottom_pane(&mut cols[1], v2, true);
+                });
+            }
+        } else {
+            self.bottom_pane(ui, v1, false);
+        }
+    }
+
+    /// 视图类型选择:帧表 / 通道 / 聚合 / 多帧
+    fn view_tabs(ui: &mut Ui, cur: &mut usize) {
+        ui.selectable_value(cur, 0, "帧表");
+        ui.selectable_value(cur, 1, "通道");
+        ui.selectable_value(cur, 2, "聚合");
+        ui.selectable_value(cur, 3, "多帧");
+    }
+
+    /// 视图区单个视图:0 帧表 / 1 通道统计 / 2 聚合 / 3 多帧报文(second = 第二栏)
+    fn bottom_pane(&mut self, ui: &mut Ui, view: usize, second: bool) {
+        let Some(ds) = self.ds.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new("打开日志文件开始分析(hex 日志 / candump / pcap / pcapng)")
+                        .color(dim(ui)),
+                );
+            });
+            return;
+        };
+        match view {
+            1 => views::channels_panel(ui, &ds),
+            2 => self.agg_tab(ui),
+            3 => self.tp_tab(ui, &ds, second),
+            _ => self.frame_pane(ui, &ds, second),
+        }
+    }
+
+    /// 帧表视图(含视图条 / 过滤 / 排序 / 选中联动)
+    fn frame_pane(&mut self, ui: &mut Ui, ds: &Dataset, second: bool) {
+        // ---- 视图条:命名视图预设(过滤+排序+显示模式)一键切换(仅第一栏) ----
+        if !second {
+            let mut apply_view: Option<usize> = None;
+            let mut del_view: Option<usize> = None;
+            let mut save_view = false;
+            let cur_filter = self.filter.clone();
+            let views = self.views.clone();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("视图").size(11.0).color(dim(ui)));
+                for (i, v) in views.iter().enumerate() {
+                    let active = !v.filter.is_empty() && v.filter == cur_filter;
+                    let text = if active {
+                        egui::RichText::new(format!("● {}", v.name)).size(11.0).strong()
+                    } else {
+                        egui::RichText::new(v.name.as_str()).size(11.0)
+                    };
+                    let r = ui.add_sized([0.0, 17.0], egui::Button::new(text));
+                    if r.clicked() {
+                        apply_view = Some(i);
+                    }
+                    if r.secondary_clicked() {
+                        del_view = Some(i);
+                    }
+                }
+                let r = ui.add_sized([0.0, 17.0], egui::Button::new(egui::RichText::new("＋ 存为视图").size(11.0)));
+                if r.on_hover_text("把当前过滤/排序/显示模式存成一个视图;右键视图可删除").clicked() {
+                    save_view = true;
+                }
+            });
+            if let Some(i) = del_view {
+                if i < self.views.len() {
+                    let name = self.views.remove(i).name;
+                    self.status = format!("已删除视图 {name}");
+                    self.save_session();
+                }
+            }
+            if let Some(i) = apply_view {
+                if let Some(v) = self.views.get(i).cloned() {
+                    self.filter = v.filter.clone();
+                    self.bottom_view = v.bottom_view;
+                    self.sort = (sort_key_from_u8(v.sort), v.sort_desc);
+                    self.rebuild_shown();
+                    self.status = format!("已切换视图 {}", v.name);
+                }
+            }
+            if save_view {
+                let name = format!("视图 {}", self.views.len() + 1);
+                self.views.push(ViewPreset {
+                    name: name.clone(),
+                    filter: self.filter.clone(),
+                    bottom_view: self.bottom_view,
+                    sort: sort_key_to_u8(self.sort.0),
+                    sort_desc: self.sort.1,
+                });
+                self.status = format!("已保存视图 {name}");
+                self.save_session();
+            }
+        }
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "帧 {} / {}",
+                        if second { self.shown2.len() } else { self.shown.len() },
+                        ds.frames.len(),
+                    ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(140, 148, 160)),
+                );
+                // 过滤框(自顶栏移入,作用于帧表)
+                // 第二栏有独立的过滤条件:分屏时两栏可各看各的(如左栏 bcp、右栏 ccs)
+                let mut f = if second { self.filter2.clone() } else { self.filter.clone() };
+                let resp = ui.add(
+                    TextEdit::singleline(&mut f)
+                        .hint_text(if second { "过滤(第二栏):文本/id:/pgn:/!词" } else { "过滤:文本/协议/通道…" })
+                        .desired_width(180.0)
+                        .font(egui::TextStyle::Small),
+                );
+                if resp.changed() {
+                    self.set_pane_filter(second, f);
+                }
+                if self.sel.is_some() {
+                    if ui.button("跳到选中帧").clicked() {
+                        self.want_scroll = self.sel;
+                    }
+                }
+            });
+            let mut sel = self.sel;
+            let mut want = self.want_scroll.take();
+            let mut out_filter: Option<String> = None;
+            let mut hover_frame: Option<u32> = None;
+            let mut dbl_frame: Option<u32> = None;
+            let sort_before = self.sort;
+            views::frame_table(
+                ui,
+                ds,
+                if second { &self.shown2 } else { &self.shown },
+                sel,
+                &mut sel,
+                &mut want,
+                &mut self.sort,
+                &mut out_filter,
+                &mut hover_frame,
+                &mut dbl_frame,
+            );
+            self.hover_frame = hover_frame;
+            if let Some(d) = dbl_frame {
+                self.open_detail(d);
+            }
+            if sel != self.sel {
+                self.sel = sel;
+                self.sel_path.clear();
+                self.sync_plot_cursor();
+            }
+            self.want_scroll = want;
+            if self.sort != sort_before {
+                self.rebuild_shown();
+            }
+            if let Some(tok) = out_filter.take() {
+                self.set_pane_filter(second, tok.clone());
+                self.status = format!("已过滤: {tok}(右键帧可快速过滤)");
+            }
+    }
+
+    /// 多帧报文视图:J1939 TP 重组后的完整报文(BCP/BRM/BCS 等);点一行即选中对应的重组帧
+    fn tp_tab(&mut self, ui: &mut Ui, ds: &Dataset, second: bool) {
+        if ds.tp_msgs.is_empty() {
+            ui.label(
+                egui::RichText::new("无多帧重组报文(需要日志里出现 J1939 TP.BAM 或 RTS/CTS 多帧传输)")
+                    .color(dim(ui)),
+            );
+            return;
+        }
+        // 过滤条件与本栏帧表共用(报文名 / id: / pgn: / 信号值 / !词):
+        // 直接从本栏帧表的可见帧集合里挑出重组报文,口径完全一致(如 pgn:600 只留 BCP)
+        let filter = if second { self.filter2.clone() } else { self.filter.clone() };
+        let rows: Vec<u32> = if filter.trim().is_empty() {
+            (0..ds.tp_msgs.len() as u32).collect()
+        } else {
+            let mut keep = vec![false; ds.frames.len()];
+            for &fi in if second { &self.shown2 } else { &self.shown } {
+                keep[fi as usize] = true;
+            }
+            (0..ds.tp_msgs.len() as u32).filter(|&i| keep[ds.tp_msgs[i as usize].frame as usize]).collect()
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("多帧 {} / {}", rows.len(), ds.tp_msgs.len()))
+                    .size(11.5)
+                    .color(Color32::from_rgb(140, 148, 160)),
+            );
+            let mut f = filter;
+            let resp = ui.add(
+                TextEdit::singleline(&mut f)
+                    .hint_text("过滤:报文名 / id: / pgn: / 信号值 / !词")
+                    .desired_width(200.0)
+                    .font(egui::TextStyle::Small),
+            );
+            if resp.changed() {
+                self.set_pane_filter(second, f);
+            }
+        });
+        if rows.is_empty() {
+            ui.label(egui::RichText::new("当前过滤条件下没有多帧报文(清空过滤框恢复全部)").color(dim(ui)));
+            return;
+        }
+        let row_h = 17.0;
+        let (x_name, x_len, x_sig) = (78.0f32, 218.0f32, 312.0f32);
+        let hc = dim(ui);
+        let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
+        for (s, x) in [("时间(s)", 4.0), ("报文", x_name), ("长度/分片", x_len), ("解码结果(无 DBC 时为载荷 hex)", x_sig)] {
+            ui.painter()
+                .text(egui::pos2(hr.left() + x, hr.center().y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(11.5), hc);
+        }
+        let base = ds.frames.first().map(|f| f.t_ns).unwrap_or(0);
+        let cur_sel = self.sel;
+        let mut pick: Option<u32> = None;
+        let mut dbl: Option<u32> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show_rows(ui, row_h, rows.len(), |ui, range| {
+                for r in range {
+                    let m = &ds.tp_msgs[rows[r] as usize];
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                    let p = ui.painter();
+                    if Some(m.frame) == cur_sel {
+                        p.rect_filled(rect, 1.0, sel_bg(ui));
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 1.0, hover_bg(ui));
+                    }
+                    if resp.clicked() {
+                        pick = Some(m.frame);
+                    }
+                    if resp.double_clicked() {
+                        dbl = Some(m.frame);
+                    }
+                    let cy = rect.center().y;
+                    let mono = egui::FontId::monospace(12.0);
+                    let c = txt(ui);
+                    let t_s = (m.t_ns.saturating_sub(base)) as f64 / 1e9;
+                    p.text(egui::pos2(rect.left() + 4.0, cy), egui::Align2::LEFT_CENTER, format!("{t_s:.3}"), mono.clone(), c);
+                    p.text(
+                        egui::pos2(rect.left() + x_name, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{} PGN {:#06X}", m.name, m.pgn),
+                        mono.clone(),
+                        c,
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + x_len, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}B/{}片", m.total, m.nfrag),
+                        mono.clone(),
+                        c,
+                    );
+                    let sig_s = if m.sigs.is_empty() {
+                        m.payload.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+                    } else {
+                        m.sigs
+                            .iter()
+                            .map(|(n, v, u)| {
+                                // 与帧表摘要同一套数值格式(避免 -0.099999994 这类单精度尾数)
+                                let vs = iotprobe_core::model::Value::F(*v).display();
+                                if u.is_empty() { format!("{n}={vs}") } else { format!("{n}={vs}{u}") }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let clip = egui::Rect::from_min_max(egui::pos2(rect.left() + x_sig, rect.top()), rect.max);
+                    // 悬停浮层:完整解码结果,每个参数一行(行宽不够被截断时不必点开)
+                    let sig_tip = sig_s.replace(", ", "\n");
+                    p.with_clip_rect(clip).text(egui::pos2(clip.left(), cy), egui::Align2::LEFT_CENTER, sig_s, mono, c);
+                    resp.on_hover_text(sig_tip);
+                }
+            });
+        if let Some(d) = dbl {
+            self.open_detail(d);
+        }
+        if let Some(f) = pick {
+            // 与帧表 / 曲线光标联动:选中该重组报文
+            self.sel = Some(f);
+            self.sel_path.clear();
+            self.want_scroll = Some(f);
+            self.sync_plot_cursor();
+        }
+    }
+
     fn agg_tab(&mut self, ui: &mut Ui) {
         let Some(ds) = self.ds.clone() else {
             ui.label(egui::RichText::new("未加载数据").color(dim(ui)));
@@ -7424,7 +8821,62 @@ impl App {
                     if closed {
                         continue;
                     }
+                    // T6:mux 分支信号按选择器值二级折叠(组头 "ParamId = 44 (n)");普通信号平铺在前
+                    let mut items: Vec<SigTreeItem> = vec![];
+                    let mut mux_groups: Vec<(u64, Vec<usize>)> = vec![];
+                    let mut sel_name = String::new();
                     for &i in idxs {
+                        if let Some((sn, mv)) = &ds.signals[i].mux_of {
+                            if sel_name.is_empty() {
+                                sel_name = sn.clone();
+                            }
+                            match mux_groups.iter_mut().find(|(v, _)| *v == *mv) {
+                                Some((_, v)) => v.push(i),
+                                None => mux_groups.push((*mv, vec![i])),
+                            }
+                        } else {
+                            items.push(SigTreeItem::Row(i));
+                        }
+                    }
+                    mux_groups.sort_by_key(|(v, _)| *v);
+                    for (v, members) in mux_groups {
+                        let sub_key = format!("{g}#mux{v}");
+                        let sub_closed = self.sig_group_closed.contains(&sub_key) && q.is_empty();
+                        items.push(SigTreeItem::MuxHdr { value: v, count: members.len(), closed: sub_closed, key: sub_key, sel: sel_name.clone() });
+                        if !sub_closed {
+                            for i in members {
+                                items.push(SigTreeItem::Row(i));
+                            }
+                        }
+                    }
+                    for item in items {
+                        let i = match item {
+                            SigTreeItem::MuxHdr { value, count, closed, key, sel } => {
+                                let hr = ui
+                                    .allocate_ui(egui::vec2(ui.available_width(), 15.0), |ui| {
+                                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 15.0), Sense::click());
+                                        ui.painter().text(Pos2::new(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, if closed { "▸" } else { "▾" }, FontId::monospace(9.0), dim(ui));
+                                        ui.painter().text(
+                                            Pos2::new(r.left() + 36.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            format!("{sel} = {value} ({count})"),
+                                            FontId::monospace(11.0),
+                                            Color32::from_rgb(150, 190, 230),
+                                        );
+                                        resp
+                                    })
+                                    .inner;
+                                if hr.clicked() && q.is_empty() {
+                                    if self.sig_group_closed.contains(&key) {
+                                        self.sig_group_closed.remove(&key);
+                                    } else {
+                                        self.sig_group_closed.insert(key);
+                                    }
+                                }
+                                continue;
+                            }
+                            SigTreeItem::Row(i) => i,
+                        };
                         let s = &ds.signals[i];
                         let on = self.sig_sel.contains(&s.key);
                         let fav = self.fav_sigs.contains(&s.key);
@@ -7434,6 +8886,8 @@ impl App {
                             .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
                             .unwrap_or_else(|| views::series_color(i));
                         let name = s.key.split_once('·').map(|(_, n)| n).unwrap_or(s.key.as_str());
+                        // T5:中文注释附在信号名后(悬停看全文)
+                        let comment = self.sig_comments.get(&s.key).cloned().unwrap_or_default();
                         let resp = ui.allocate_ui(egui::vec2(ui.available_width(), 15.0), |ui| {
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 15.0), Sense::click());
                             ui.painter().rect_filled(
@@ -7441,11 +8895,14 @@ impl App {
                                 3.0,
                                 if on { color } else { Color32::from_rgb(60, 64, 72) },
                             );
-                            let text = if s.unit.is_empty() {
+                            let mut text = if s.unit.is_empty() {
                                 name.to_string()
                             } else {
                                 format!("{name} [{}]", s.unit)
                             };
+                            if !comment.is_empty() {
+                                text.push_str(&format!("  {comment}"));
+                            }
                             ui.painter().text(
                                 Pos2::new(r.left() + 24.0, r.center().y),
                                 Align2::LEFT_CENTER,
@@ -7478,7 +8935,8 @@ impl App {
                                 }
                             }
                         }
-                        resp.inner.on_hover_text(&s.key);
+                        let tip = if comment.is_empty() { s.key.clone() } else { format!("{}\n说明:{}", s.key, comment) };
+                        resp.inner.on_hover_text(tip);
                     }
                     ui.add_space(2.0);
                 }
@@ -7581,7 +9039,11 @@ fn compute_agg(ds: &Dataset) -> Vec<AggRow> {
     let mut map: HashMap<(u16, u16, String), Acc> = HashMap::new();
     for f in &ds.frames {
         let key = match f.proto {
-            Proto::Can | Proto::CanFd => f.summary.split_whitespace().next().unwrap_or("?").to_string(),
+            // T4:聚合键 = ID + DLC(同 ID 不同 DLC 分行;不依赖摘要首 token,避免 "DLC≠DBC" 前缀干扰)
+            Proto::Can | Proto::CanFd => match ds.records.get(f.record as usize).and_then(|r| r.can_id) {
+                Some(c) => format!("0x{:X}{}·{}B", c & 0x1FFF_FFFF, if c & 0x8000_0000 != 0 { "x" } else { "" }, f.len),
+                None => f.summary.split_whitespace().next().unwrap_or("?").to_string(),
+            },
             Proto::ModbusRtu | Proto::ModbusTcp => {
                 let unit = f.summary.split(' ').find(|w| w.starts_with("unit")).unwrap_or("unit?");
                 format!("{unit}·{}", f.dir.label())
@@ -7610,11 +9072,12 @@ fn compute_agg(ds: &Dataset) -> Vec<AggRow> {
         let p95 = d[((n as f64) * 0.95) as usize % n];
         // DBC 标称周期比对:聚合键形如 "0x1A0"/"0x18FF0102x"(CAN),按 29bit+扩展位查表
         let nominal = dbc.as_ref().and_then(|dbc| {
-            let t = key.trim().to_lowercase();
-            let t = t.strip_prefix("0x")?;
+            // 聚合键形如 "0x1A0·8B"/"0x18FF0102x·8B":取 '·' 前的 ID 段查标称周期
+            let idpart = key.split('·').next()?.trim().to_lowercase();
+            let t = idpart.strip_prefix("0x")?;
             let ext = t.ends_with('x');
             let id = u32::from_str_radix(t.trim_end_matches('x'), 16).ok()?;
-            dbc.msgs.get(&iotprobe_core::dbc::msg_key(id, ext)).and_then(|m| m.cycle_ms)
+            dbc.defs(iotprobe_core::dbc::msg_key(id, ext)).into_iter().find_map(|m| m.cycle_ms)
         });
         let dev = nominal.map(|nom| (mean - nom as f64) / nom as f64 * 100.0);
         rows.push(AggRow {

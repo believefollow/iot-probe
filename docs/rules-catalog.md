@@ -10,6 +10,7 @@
 |---|---|---|---|
 | generic-bms | `samples/rules-pack/generic-bms/`(生成器:`gen_samples`) | 通用 BMS 温度/运行状态演示 | TEMP_OVER_LIMIT / TEMP_HIGH / MOTOR_IDLE |
 | generic-heartbeat | `samples/rules-pack/generic-heartbeat/` | 通道静默(心跳丢失) | BUS_SILENCE |
+| pms-u2 | `samples/rules-pack/pms-u2/` | ZLG PMS-U2/PWS1-135 储能 PCS CAN(配 v2.1 DBC)·v2 | LIFE_FRAME_PRESENT / PWR_SET_CMD / BUS_SILENCE / P44_OUT_OF_RANGE / LIFE_WATCHDOG / SET_NO_ACK / ACK_RTT_HIGH + anchors/pairs |
 | demo-bms | `crates/websrv/assets/demo-bms.rules.yaml`(Web 演示数据) | Web 实时台演示:电机温度带持续时长+变化率 | MOTOR_TEMP_WARN / MOTOR_TEMP_FAULT / MOTOR_TEMP_DROP |
 
 ### generic-bms
@@ -25,6 +26,26 @@
 | 规则 | 级别 | 触发条件 | 说明 |
 |---|---|---|---|
 | BUS_SILENCE | warn | 通道 `candump` 静默 > 80ms | 心跳/周期帧丢失;消息含实际静默时长 |
+
+### pms-u2
+
+ZLG PMS-U2 / PWS1-135 储能变流器,监控板 To_DSP ↔ DSP 的 CAN(DCAN-A 1Mbps 29 位扩展帧)。配套 DBC `PMS-U2_can0_完整_v2.dbc`(v2.1)。协议事实与改进任务卡见 [改进实施计划-PMS-U2.md](改进实施计划-PMS-U2.md);夹具与期望见 `samples/rules-pack/pms-u2/fixtures/expected.md`。
+
+**v2(T1–T9 实施后)**:引擎已支持 DLC 区分(T4)、CM_ 中文注释(T5)、anchors 合成时间轴(T7)、pairs 配对(T8)、heartbeat 看门狗(T8)。
+
+| 规则 | 级别 | 触发条件 | 说明 |
+|---|---|---|---|
+| LIFE_FRAME_PRESENT | info | frame `0x860ff11x` **dlc:8**,once | 生命/对时帧出现(周期标称 2038ms);T4 后只匹配 DLC8 |
+| PWR_SET_CMD | info | frame `0x865ff11x` **dlc:4**,once | 有功功率设置命令(抓包中全部 ParamId 44) |
+| BUS_SILENCE | warn | 通道静默 > 200ms | 健康日志最大帧间隔 10.5ms,不误报 |
+| P44_OUT_OF_RANGE | warn | P44 原始值 < -14000 或 > 14000 | 有功设定越限(u2 表 mult=1,按原始值) |
+| LIFE_WATCHDOG | fault | **heartbeat** `0x860ff11x` dlc:8,> 3s | 生命帧看门狗:总线有别的帧也能检出生命帧丢失(3s≈1.47×2.0387s) |
+| SET_NO_ACK | warn | **pair_timeout** 参数设置→应答 | 设置命令无应答(配对 pass 产出) |
+| ACK_RTT_HIGH | warn | RTT·参数设置→应答 > 5ms | 应答时延越限(实测中位 0.42ms) |
+
+另有 `anchors`(生命帧时钟合成无时间戳日志的时间轴,标 syn)与 `pairs`(按 ParamId 配对算 RTT)。
+
+> 实测(v2 包 + v2.1 DBC):fd_err/life_cmd_ack PASS;gap **FAIL**(看门狗 fault);no_ts **WARN**(稀疏夹具合成后帧间隔≈1s 触发 BUS_SILENCE/ACK_RTT,属预期)。合成轴 vs 主机基准 p95≈140ms(板载时钟漂移,详见包 README)。`rules-proposed.yaml` 为最初目标形态留档(已并入 rules.yaml)。
 
 ### demo-bms(持续时长 + 变化率示范)
 

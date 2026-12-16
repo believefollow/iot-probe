@@ -1,0 +1,82 @@
+# PMS-U2 / PWS1-135 规则包（v2：T1–T9 实施后引擎可跑）
+# 协议事实见 docs/改进实施计划-PMS-U2.md §0。
+# v2 新增：anchors（T7 合成时间轴）/ pairs（T8 请求↔应答配对）/ heartbeat（T8 生命帧看门狗）。
+# 阈值按原始值（u2 表 mult=1）；看门狗 3s ≈ 1.47×2.0387s（按 2s 设会持续误报）。
+pack: pms-u2
+meta: { vendor: zlg, model: pms-u2-pws1-135, version: "2.0" }
+
+# T7：无时间戳日志用生命帧时钟做锚点，先最小二乘拟合再按帧序号插值
+anchors:
+  - id: 0x0860FF11
+    ext: true
+    dlc: 8
+    year_base: 2000          # data[2] = 年-100 → 年 = 2000 + data[2]（抓包显示 2035，未对时）
+    clock: [2, 3, 4, 5, 6, 7] # data 字节下标：年-100, 月, 日, 时, 分, 秒
+
+# T8：请求↔应答配对，按 ParamId(data[0..1]) 配对算 RTT
+pairs:
+  - name: 参数设置→应答
+    req: [0x0865FF11, 0x0860FF11]
+    resp: [0x086511FD, 0x086011FD, 0x086A11FD]
+    dlc: 4
+    key: [0, 16]             # ParamId = data[0] | data[1]<<8
+    timeout: 1s
+
+rules:
+  # 生命/对时帧出现（0x0860FF11 DLC8；T4 后只匹配 DLC8，DLC4 命令不再误命中）
+  - id: LIFE_FRAME_PRESENT
+    level: info
+    on: frame
+    frame_id: "0x860ff11x"
+    dlc: 8
+    once: true
+    message: "生命/对时帧出现 {id}（周期标称 2038ms）"
+
+  # 有功功率设置命令出现（0x0865FF11 DLC4，抓包中全部 ParamId 44）
+  - id: PWR_SET_CMD
+    level: info
+    on: frame
+    frame_id: "0x865ff11x"
+    dlc: 4
+    once: true
+    message: "有功功率设置命令出现 {id}"
+
+  # 总线静默（健康日志最大帧间隔 10.5ms，200ms 阈值不会误报）
+  - id: BUS_SILENCE
+    level: warn
+    on: timeout
+    timeout: 200ms
+    message: "总线静默超 {timeout}（实测 {silence}s，通道 {channel}）"
+
+  # 有功设定越限（P44 原始值范围 ±14000；u2 表 mult=1，按原始值判定）
+  - id: P44_OUT_OF_RANGE
+    level: warn
+    on: signal
+    signal: P44_Active_power_setpoint
+    when: "$ < -14000 || $ > 14000"
+    message: "有功设定越限 {value}（原始值范围 ±14000）"
+
+  # T8：生命帧看门狗（按 ID+DLC 分组；总线有别的帧也能检出生命帧丢失）
+  - id: LIFE_WATCHDOG
+    level: fault
+    on: heartbeat
+    frame_id: "0x860ff11x"
+    dlc: 8
+    period: 2040ms
+    timeout: 3s
+    message: "生命帧超时（标称 {period}，静默 {silence}s）"
+
+  # T8：设置命令无应答（配对 pass 产出；级别/文案在此声明）
+  - id: SET_NO_ACK
+    level: warn
+    on: pair_timeout
+    pair: 参数设置→应答
+    message: "ParamId={key} 设为 {value} 后 {timeout}s 无应答"
+
+  # T8：应答时延越限（实测中位 0.42ms / 最大 0.67ms）
+  - id: ACK_RTT_HIGH
+    level: warn
+    on: signal
+    signal: RTT·参数设置→应答
+    when: "$ > 5"
+    message: "参数应答时延 {value}ms 超 5ms（实测中位 0.42ms）"

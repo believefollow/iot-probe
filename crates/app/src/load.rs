@@ -99,10 +99,27 @@ pub fn build_cfg(
                     if enc != "UTF-8" {
                         warnings.push(format!("DBC {} 非 UTF-8(按 {enc} 解码,建议转存 UTF-8)", p.display()));
                     }
-                    let skipped = merged.merge(iotprobe_core::dbc::parse(&text));
+                    let parsed = iotprobe_core::dbc::parse(&text);
+                    let this_count = parsed.msgs.len();
+                    let label = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                    let skipped = merged.merge(parsed, &label);
                     loaded += 1;
                     if !skipped.is_empty() {
-                        warnings.push(format!("DBC {} 与先前启用的报文 ID 冲突,{} 条未覆盖(先选优先)", p.display(), skipped.len()));
+                        // T2:冲突透明化 —— 列出冲突 ID、生效方、丢弃信号数
+                        let lost: Vec<String> = skipped
+                            .iter()
+                            .map(|k| format!(
+                                "0x{:X}{}(生效自 {},丢弃 {} 信号)",
+                                k & 0x1FFF_FFFF,
+                                if k >> 31 != 0 { "x" } else { "" },
+                                merged.owner_of(*k),
+                                merged.dropped_sigs(*k)
+                            ))
+                            .collect();
+                        warnings.push(format!("DBC {}:与先前启用冲突 {} 条 → {}", p.display(), skipped.len(), lost.join("、")));
+                        if skipped.len() == this_count {
+                            warnings.push(format!("DBC {}:报文已全部被先前启用的 DBC 覆盖,零贡献,建议取消勾选", p.display()));
+                        }
                     }
                 }
                 Err(e) => warnings.push(format!("DBC {}: {e}", p.display())),

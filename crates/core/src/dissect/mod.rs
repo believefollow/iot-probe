@@ -66,14 +66,31 @@ pub fn dec_for_test() -> Dec<'static> {
 
 impl SigAcc {
     pub fn push(&mut self, key: &str, unit: &str, t: u64, v: f64, frame: u32) {
+        self.push_mux(key, unit, t, v, frame, None);
+    }
+    /// T6:带复用归属的信号点(mux_of = 选择器名+本帧选择器值)
+    pub fn push_mux(&mut self, key: &str, unit: &str, t: u64, v: f64, frame: u32, mux_of: Option<(String, u64)>) {
         if let Some(&i) = self.map.get(key) {
             self.series[i].pts.push((t, v, frame));
             if self.series[i].unit.is_empty() && !unit.is_empty() {
                 self.series[i].unit = unit.to_string();
             }
+            if self.series[i].mux_of.is_none() {
+                self.series[i].mux_of = mux_of;
+            }
         } else {
             self.map.insert(key.to_string(), self.series.len());
-            self.series.push(Series { key: key.to_string(), unit: unit.to_string(), pts: vec![(t, v, frame)] });
+            self.series.push(Series { key: key.to_string(), unit: unit.to_string(), pts: vec![(t, v, frame)], mux_of });
+        }
+    }
+    /// 帧下标重排(全局排序后调用):信号点记录的帧下标同步到新位置
+    pub fn remap_frames(&mut self, new_of: &[u32]) {
+        for s in &mut self.series {
+            for p in &mut s.pts {
+                if let Some(&n) = new_of.get(p.2 as usize) {
+                    p.2 = n;
+                }
+            }
         }
     }
     pub fn into_series(mut self) -> Vec<Series> {
@@ -135,6 +152,11 @@ impl<'a> Dec<'a> {
     pub fn sig(&mut self, key: &str, unit: &str, v: f64) {
         let (t, f) = (self.t_ns, self.frame);
         self.sigs.push(key, unit, t, v, f);
+    }
+    /// T6:带复用归属的信号(CAN mux 分支信号)
+    pub fn sig_mux(&mut self, key: &str, unit: &str, v: f64, mux_of: Option<(String, u64)>) {
+        let (t, f) = (self.t_ns, self.frame);
+        self.sigs.push_mux(key, unit, t, v, f, mux_of);
     }
 }
 
@@ -337,6 +359,30 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
         }
     }
 
+    // T7:无时间戳日志(全部 t_ns=0)用规则包锚点合成时间轴(核心不内置厂商常数)。
+    // 合成后再归零;ts_src 标 Synth,界面/报告如实标注"合成"。
+    if !records.is_empty() && records.iter().all(|r| r.t_ns == 0) {
+        let mut synthesized = false;
+        for pack in &cfg.rule_packs {
+            for a in &pack.anchors {
+                if let Ok(st) = crate::timeline::synthesize(&mut records, a) {
+                    warnings.push(format!(
+                        "日志无时间戳:时间轴为合成(锚点 0x{:X}{} DLC{} ×{},跨度 {:.1}s,时基 syn;板载时钟 1s 分辨率,拟合后误差约数十 ms)",
+                        a.id, if a.ext { "x" } else { "" }, a.dlc, st.anchors, st.span_s
+                    ));
+                    synthesized = true;
+                    break;
+                }
+            }
+            if synthesized {
+                break;
+            }
+        }
+        if !synthesized {
+            warnings.push("日志无时间戳:全部 t_ns=0,时间轴/曲线/时序规则失效(挂载含 anchors 的规则包可合成时间轴)".into());
+        }
+    }
+
     // 时间基准归零
     let t0 = records.iter().map(|r| r.t_ns).min().unwrap_or(0);
     for r in &mut records {
@@ -355,10 +401,17 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
     }
 
     let mut strings = Strings::default();
+    // T10:懒帧(字段树预算用尽)解码用的临时字符串表,逐帧复用清空。
+    // 懒帧的字段显示名 intern 进 scratch 而非持久 strings —— 预算用尽后不再污染持久表
+    // (带 DBC 时百万级"信号=值"唯一串是内存大头),字段树本身也不存储。
+    let mut scratch = Strings::default();
     let mut sigs = SigAcc::default();
     let mut events: Vec<Event> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut decoded: Vec<Option<Arc<Decoded>>> = Vec::new();
+    let mut tp_msgs: Vec<crate::model::TpMsg> = Vec::new();
+    // 重组报文落成正式帧用的(合成记录, 摘要, 字段树, 协议):通道循环结束后、全局排序前并入
+    let mut tp_synth: Vec<(Record, String, Vec<Field>, Proto)> = Vec::new();
     let mut channels: Vec<ChannelMeta> = Vec::new();
     // 大文件护栏:字段树是内存大头,超过预算的通道不再存储(详情页按需解码)
     let mut tree_budget: usize = LAZY_TREE_LIMIT;
@@ -680,13 +733,14 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
         // ---- 解码 ----
         let mut can_total = 0u32; // 体检卡:CAN 帧总数(MVP C2)
         let mut can_dbc_hit = 0u32; // 体检卡:DBC 解出信号的 CAN 帧数
+        let mut can_errors = 0u32; // T9:CAN 错误帧计数(不入数据流/帧表/ID 统计)
         let mut mqtt_v5 = false; // 会话级:CONNECT level≥5 时置位(属性段跳过)
         let mut pending_rtu: HashMap<u8, (u8, u16, u16, u64)> = HashMap::new(); // unit → (func, start, qty, 请求时间)
         let mut pending_tcp: HashMap<u16, (u8, u16, u16, u64)> = HashMap::new(); // tid → (func, start, qty, 请求时间)
         let mut sdo_pairers: HashMap<(u16, u16), canopen::SdoPairer> = HashMap::new(); // (src,ch) → SDO 请求/响应配对(F1)
         let mut s7_pairers: HashMap<(u16, u16), s7comm::S7Pairer> = HashMap::new(); // (src,ch) → S7 事务配对
-        // FR-3.4: J1939 TP.BAM 多帧重组会话(按源地址 SA 一路一会话)+ 总线上出现过的源地址集
-        let mut tp_bam: HashMap<u8, TpBamSess> = HashMap::new();
+        // FR-3.4: J1939 TP 多帧重组会话(BAM 广播 + RTS/CTS 点对点;按 (SA,DA) 一路一会话)+ 总线上出现过的源地址集
+        let mut tp_bam: HashMap<(u8, u8), TpBamSess> = HashMap::new();
         let mut ext_srcs: Vec<u8> = Vec::new();
 
         for &(ri, off, len) in &ch_frames {
@@ -699,8 +753,13 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                 src_names.get(src as usize).map(|s| s.as_str()).unwrap_or("?"),
                 base_label
             );
+            // T10:本帧是否存储字段树(预算未尽)。懒帧解码进 scratch,不污染持久 strings。
+            let store_tree = tree_budget > 0;
+            if !store_tree {
+                scratch.clear();
+            }
             let mut dec = Dec {
-                strings: &mut strings,
+                strings: if store_tree { &mut strings } else { &mut scratch },
                 sigs: &mut sigs,
                 events: &mut events,
                 map: cfg.map.as_ref(),
@@ -902,28 +961,62 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                     root = std::mem::take(&mut dec.fields);
                 }
                 Mode::Can(_) => {
+                    let raw_id = rec.can_id.unwrap_or(0);
+                    // T9:CAN 错误帧(CAN_ERR_FLAG / #X)不入数据流:不成帧、不污染 ID 统计,
+                    // 只产 Info 事件 + 通道计数(记录仍保留供 hex 回看)
+                    if raw_id & crate::ingest::candump::CAN_ERR_FLAG != 0 {
+                        can_errors += 1;
+                        dec.ev(EventKind::Info, format!("[{base_label}] CAN 错误帧 类别 0x{raw_id:08X}"), None);
+                        continue;
+                    }
                     if rec.proto == Proto::CanFd {
                         proto = Proto::CanFd;
                     }
                     let fd = rec.proto == Proto::CanFd;
-                    let raw_id = rec.can_id.unwrap_or(0);
                     let ext = raw_id & 0x8000_0000 != 0;
                     let id = raw_id & 0x1FFF_FFFF;
                     let id_str = if ext { format!("0x{id:X}x") } else { format!("0x{id:X}") };
                     can_total += 1;
                     let mut kids = vec![dec.f("数据", Value::Hex(d.to_vec()), 0, d.len() as u16, false, "")];
+                    // T4:按实际长度选 DBC 定义;DLC 不精确 → 信号键加长度后缀、摘要加标注,
+                    // 不并入另一 DLC 的序列(生命帧 DLC8 与参数命令 DLC4 不再串台)
+                    let mut dlc_note = String::new();
+                    let mut matched_name: Option<String> = None;
                     if let Some(dbc) = &cfg.dbc {
                         let key = crate::dbc::msg_key(id, ext);
-                        for (sig, v, label) in dbc::decode_message(dbc, key, d) {
-                            let disp = match &label {
-                                Some(l) => format!("{} = {} ({l})", sig.name, Value::F(v).display()),
-                                None => format!("{} = {}", sig.name, Value::F(v).display()),
-                            };
-                            let sk = format!("CAN {id_str}·{}", sig.name);
-                            dec.sig(&sk, &sig.unit, v);
-                            kids.push(dec.f(&disp, Value::F(v), 0, 0, true, &sig.unit));
+                        if let Some((m, exact, sigs)) = dbc::decode_message_exact(dbc, key, d) {
+                            matched_name = Some(m.name.clone());
+                            if !exact {
+                                dlc_note = format!("DLC≠DBC({}/{}) ", m.dlc, d.len());
+                            }
+                            // T6:选择器名+本帧值,供 mux 分支信号归属(信号树二级折叠)
+                            let sel_info: Option<(String, u64)> = sigs
+                                .iter()
+                                .find(|(s, _, _)| s.is_mux_sel)
+                                .map(|(s, v, _)| (s.name.clone(), *v as u64));
+                            for (sig, v, label) in sigs {
+                                let disp = match &label {
+                                    Some(l) => format!("{} = {} ({l})", sig.name, Value::F(v).display()),
+                                    None => format!("{} = {}", sig.name, Value::F(v).display()),
+                                };
+                                let sk = if exact {
+                                    format!("CAN {id_str}·{}", sig.name)
+                                } else {
+                                    format!("CAN {id_str}/{}·{}", d.len(), sig.name)
+                                };
+                                let mux_of = if !sig.is_mux_sel && (sig.mux.is_some() || !sig.mux_ranges.is_empty()) {
+                                    sel_info.clone()
+                                } else {
+                                    None
+                                };
+                                dec.sig_mux(&sk, &sig.unit, v, mux_of);
+                                kids.push(dec.f(&disp, Value::F(v), 0, 0, true, &sig.unit));
+                            }
                         }
                     }
+                    // 报文名进行摘要:帧表 / 导出里一眼可读,按报文名(如 ccs、bcl)过滤即可命中
+                    // (与多帧重组报文「… 13B BCP[多帧重组 …]」同一口径;DBC 未命中的帧不变)
+                    let msg_name = matched_name.as_deref();
                     if kids.len() > 1 {
                         can_dbc_hit += 1;
                     }
@@ -938,29 +1031,30 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                             }
                         }
                     }
-                    // FR-3.4:J1939 TP.BAM 多帧重组(GB/T 27930 BRM/BCP/BCS 等 >8B 报文)
+                    // FR-3.4:J1939 TP 多帧重组(GB/T 27930 BRM/BCP/BCS 等 >8B 报文);BAM(0x20,DA=全局)与 RTS/CTS(0x10/0x11/0x13,DA=点对点)均支持
                     if ext && d.len() >= 8 {
                         let sa = (id & 0xFF) as u8;
+                        let da = ((id >> 8) & 0xFF) as u8;
                         let pf = ((id >> 16) & 0xFF) as u8;
                         if !ext_srcs.contains(&sa) {
                             ext_srcs.push(sa);
                         }
-                        if pf == 0xEC && d[0] == 32 {
+                        if pf == 0xEC && (d[0] == 32 || d[0] == 16) {
                             // BAM 宣告:总长 / 总包数 / PGN(3B LE)
                             let total = (d[1] as usize | (d[2] as usize) << 8).min(1785);
                             let pkts = (d[3] as usize).clamp(1, 255);
                             let pgn = d[5] as u32 | (d[6] as u32) << 8 | (d[7] as u32) << 16;
-                            if let Some(old) = tp_bam.insert(sa, TpBamSess { total, pkts, pgn, buf: vec![0xFF; total], rcv: vec![false; pkts], frags: vec![] }) {
+                            if let Some(old) = tp_bam.insert((sa, da), TpBamSess { total, pkts, pgn, buf: vec![0xFF; total], rcv: vec![false; pkts], frags: vec![] }) {
                                 if old.frags.len() < old.pkts {
                                     dec.ev(EventKind::StreamDrop, format!(
-                                        "[{base_label}] TP.BAM PGN {:#06X} 重组未完成(收 {}/{} 包)即被新会话替换",
+                                        "[{base_label}] TP PGN {:#06X} 重组未完成(收 {}/{} 包)即被新会话替换",
                                         old.pgn, old.frags.len(), old.pkts), Some(fi));
                                 }
                             }
                         } else if pf == 0xEB {
                             let seq = d[0] as usize;
                             let mut done: Option<(u32, usize, usize, Vec<u8>)> = None;
-                            if let Some(s) = tp_bam.get_mut(&sa) {
+                            if let Some(s) = tp_bam.get_mut(&(sa, da)) {
                                 if seq >= 1 && seq <= s.pkts {
                                     let o = (seq - 1) * 7;
                                     let end = (o + 7).min(s.buf.len());
@@ -975,9 +1069,13 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                                 }
                             }
                             if let Some((pgn, total, nfrag, payload)) = done {
-                                tp_bam.remove(&sa);
+                                tp_bam.remove(&(sa, da));
                                 let pf2 = (pgn >> 8) as u8;
                                 let mut n_sig = 0usize;
+                                let mut sig_list: Vec<(String, f64, String)> = Vec::new();
+                                let mut tp_kids: Vec<Field> = Vec::new();
+                                let mut tp_name: Option<String> = None;
+                                let mut tp_key: Option<u32> = None;
                                 if let Some(dbc) = &cfg.dbc {
                                     // 候选目的地址:对端 SA(点对点)/ 0x00 / 0xFF(广播);
                                     // 掩码匹配 DBC 键(容忍任意优先级),命中一组即止
@@ -1001,18 +1099,72 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                                             dec.sig(&sk, &sig.unit, v);
                                             kids.push(dec.f(&disp, Value::F(v), 0, 0, true, &sig.unit));
                                             n_sig += 1;
+                                            sig_list.push((sig.name.clone(), v, sig.unit.clone()));
+                                            // hex 高亮的字节范围:小端自起始字节向上,大端自起始位(最高位)向下
+                                            let b0 = if sig.le { sig.start } else { sig.start.saturating_sub(sig.len - 1) } / 8;
+                                            tp_kids.push(dec.f(&disp, Value::F(v), b0 as usize, ((sig.len + 7) / 8) as u16, true, &sig.unit));
+                                            tp_name = dbc.msgs.get(&key).map(|m| m.name.clone());
+                                            tp_key = Some(key);
                                         }
                                         break;
                                     }
                                 }
+                                // 合成帧排在全部真实帧之后(此时最后一个分片尚未入表,下标在通道循环后回填)
                                 dec.ev(EventKind::Info, format!(
-                                    "[{base_label}] TP.BAM 重组完成 PGN {:#06X}:{total}B → {n_sig} 信号({nfrag} 包碎片)",
-                                    pgn), Some(fi));
+                                    "[{base_label}] TP 重组完成 PGN {:#06X}:{total}B → {n_sig} 信号({nfrag} 包碎片)",
+                                    pgn), Some(TP_SYNTH_PENDING));
+                                // 重组报文落成一条正式「报文」:与单帧共用帧表 / 详情 / 过滤 / 导出。
+                                // ID 口径:DBC 命中 → 沿用 DBC 里该报文的 ID(与协议库、id: 过滤一致);
+                                // 未命中 → J1939 规范 ID(优先级 6 + PF + DA + SA)
+                                let synth_id = 0x8000_0000u32
+                                    | tp_key
+                                        .map(|k| k & 0x1FFF_FFFF)
+                                        .unwrap_or((0x18u32 << 24) | ((pf2 as u32) << 16) | ((da as u32) << 8) | (sa as u32));
+                                let disp_id = synth_id & 0x1FFF_FFFF;
+                                let id_str = format!("0x{disp_id:X}x");
+                                let msg_name = tp_name.clone().unwrap_or_else(|| format!("PGN {pgn:#06X}"));
+                                let sig_txt = tp_kids.iter().map(|f| dec.strings.get(f.name).to_string()).collect::<Vec<_>>().join(" ");
+                                let summary = format!("{id_str} {total}B {msg_name}[多帧重组 {total}B/{nfrag} 片] {sig_txt}");
+                                let mut kids_tp = vec![dec.f(&format!("多帧重组载荷 {total}B/{nfrag} 片"), Value::Hex(payload.clone()), 0, total as u16, false, "")];
+                                kids_tp.extend(tp_kids);
+                                let root_tp = vec![dec.f_named(&format!("ID {id_str}"), Value::U(disp_id as u64), 0, 0, false, "", kids_tp)];
+                                tp_synth.push((
+                                    Record {
+                                        t_ns: rec.t_ns,
+                                        ts_src: rec.ts_src,
+                                        dir: rec.dir,
+                                        source: src,
+                                        channel: ch,
+                                        proto: rec.proto,
+                                        gap_n: 0,
+                                        can_id: Some(synth_id),
+                                        data: Arc::from(payload.as_slice()),
+                                    },
+                                    summary,
+                                    root_tp,
+                                    proto,
+                                ));
+                                tp_msgs.push(crate::model::TpMsg {
+                                    t_ns: rec.t_ns,
+                                    pgn,
+                                    total,
+                                    nfrag,
+                                    payload: payload.clone(),
+                                    n_sig,
+                                    sigs: sig_list,
+                                    source: src,
+                                    channel: ch,
+                                    name: msg_name,
+                                    frame: TP_SYNTH_PENDING,
+                                });
                             }
                         }
                     }
                     let sig_txt = kids.iter().skip(1).map(|f| dec.strings.get(f.name).to_string()).collect::<Vec<_>>().join(" ");
-                    summary = format!("{id_str} {}B{} {}", d.len(), if fd { "+" } else { "" }, sig_txt);
+                    summary = match msg_name {
+                        Some(n) => format!("{dlc_note}{id_str} {}B{} {n} {sig_txt}", d.len(), if fd { "+" } else { "" }),
+                        None => format!("{dlc_note}{id_str} {}B{} {}", d.len(), if fd { "+" } else { "" }, sig_txt),
+                    };
                     root.push(dec.f_named(&format!("ID {id_str}"), Value::U(id as u64), 0, 0, false, "", kids));
                 }
                 Mode::Arp => {
@@ -1088,10 +1240,11 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
                 summary,
             });
             shift_fields(&mut root, off as i32);
-            if tree_budget > 0 {
+            if store_tree {
                 tree_budget -= 1;
-                decoded.push(Some(Arc::new(Decoded { proto, ok, root })));
+                decoded.push(Some(Arc::new(Decoded { proto, ok, root, strings: None })));
             } else {
+                // 懒帧:字段树(及 scratch 里的显示名)丢弃,详情页按需解码(decode_one 自包含)
                 decoded.push(None);
             }
         }
@@ -1188,7 +1341,32 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
             decoder,
             spec_idx: match &mode { Mode::Custom(i) => Some(*i), _ => None },
             dbc_hit: if can_total > 0 { Some((can_dbc_hit, can_total)) } else { None },
+            error_frames: can_errors,
         });
+    }
+
+    // ---- 多帧重组报文并入正式帧表:记录 / 帧 / 字段树一一对应 ----
+    // 合成帧下标 = 当前帧总数起连续编号(产生顺序);占位的事件 / TpMsg 在此回填
+    let tp_base = frames.len() as u32;
+    {
+        let mut k = 0u32;
+        for e in &mut events {
+            if e.frame == Some(TP_SYNTH_PENDING) {
+                e.frame = Some(tp_base + k);
+                k += 1;
+            }
+        }
+        for (k, m) in tp_msgs.iter_mut().enumerate() {
+            m.frame = tp_base + k as u32;
+        }
+    }
+    for (rec, summary, root, proto) in tp_synth.drain(..) {
+        let ri = records.len() as u32;
+        let len = rec.data.len() as u32;
+        let (t_ns, ts_src, dir, source, channel) = (rec.t_ns, rec.ts_src, rec.dir, rec.source, rec.channel);
+        records.push(rec);
+        decoded.push(Some(Arc::new(Decoded { proto, ok: true, root, strings: None })));
+        frames.push(Frame { record: ri, off: 0, len, t_ns, ts_src, dir, source, channel, proto, seq: 0, gap_n: 0, summary });
     }
 
     // ---- 全局按时间排序 ----
@@ -1203,6 +1381,24 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
             let c = counters.entry((f.source, f.channel)).or_insert(0);
             *c += 1;
             f.seq = *c;
+        }
+    }
+
+    // ---- 帧下标重排:排序改变了帧位置,事件 / 信号点 / 重组报文引用的帧下标同步到新位置 ----
+    // (单通道时序日志里排序为恒等;多通道合并或插入重组报文后原下标不再等于新下标)
+    {
+        let mut new_of: Vec<u32> = vec![0; frames.len()];
+        for (k, &i) in ord.iter().enumerate() {
+            new_of[i] = k as u32;
+        }
+        for e in &mut events {
+            if let Some(f) = e.frame {
+                e.frame = new_of.get(f as usize).copied();
+            }
+        }
+        sigs.remap_frames(&new_of);
+        for m in &mut tp_msgs {
+            m.frame = new_of[m.frame as usize];
         }
     }
 
@@ -1281,6 +1477,7 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
         decoded: sorted_decoded,
         signals: sigs.into_series(),
         events,
+        tp_msgs,
         channels,
         strings,
         warnings,
@@ -1294,10 +1491,16 @@ pub fn analyze(sources: Vec<SourceData>, cfg: &AnalyzeCfg) -> Dataset {
     ds
 }
 
-/// 字段树存储预算:超过此帧数的通道不再保留解码树(内存大头),详情页按需解码
-pub const LAZY_TREE_LIMIT: usize = 300_000;
+/// 多帧重组报文合成帧的占位帧下标(通道循环结束后回填为真实下标)
+const TP_SYNTH_PENDING: u32 = u32::MAX;
 
-/// FR-3.4:J1939 TP.BAM 重组会话(每个源地址同时最多一路广播传输)
+/// 字段树存储预算:超过此帧数的帧不再保留解码树(内存大头),详情页按需解码。
+/// T10:decode_one 改为自包含(不再克隆整张字符串表)且懒帧不再污染持久串表后,按需解码廉价,
+/// 故把预算从 300k 降到 50k —— can0_1.log(376k 帧+v2.1 DBC)峰值内存 513MB→266MB(降约 48%)。
+/// 帧表摘要/信号/事件不受影响;详情点开任意帧即时解码。
+pub const LAZY_TREE_LIMIT: usize = 50_000;
+
+/// FR-3.4:J1939 TP 重组会话(BAM/RTS;每个 (SA,DA) 同时最多一路传输)
 struct TpBamSess {
     total: usize,
     pkts: usize,
@@ -1330,7 +1533,9 @@ pub fn decode_one(ds: &Dataset, fi: usize) -> Option<Decoded> {
     }
     let d = &rec.data[f.off as usize..(f.off + f.len) as usize];
     let ctx = &ds.decode_ctx;
-    let mut strings = ds.strings.clone();
+    // T10:不再克隆整张 ds.strings(大文件懒解码时那是百万级串表)。
+    // 用全新表解码本帧,随 Decoded 自带返回(strings: Some),显示路径用它而非 ds.strings。
+    let mut strings = Strings::default();
     let mut sigs = SigAcc::default();
     let mut ev: Vec<Event> = Vec::new();
     let mut dec = Dec {
@@ -1484,12 +1689,18 @@ pub fn decode_one(ds: &Dataset, fi: usize) -> Option<Decoded> {
             let mut kids = vec![dec.f("数据", Value::Hex(d.to_vec()), 0, d.len() as u16, false, "")];
             if let Some(dbc) = &ctx.dbc {
                 let key = crate::dbc::msg_key(id, ext);
-                for (sig, v, label) in dbc::decode_message(dbc, key, d) {
-                    let disp = match &label {
-                        Some(l) => format!("{} = {} ({l})", sig.name, Value::F(v).display()),
-                        None => format!("{} = {}", sig.name, Value::F(v).display()),
-                    };
-                    kids.push(dec.f(&disp, Value::F(v), 0, 0, true, &sig.unit));
+                // T4:与主分析路径同口径 —— 按长度选定义,DLC 不精确时标注
+                if let Some((m, exact, sigs)) = dbc::decode_message_exact(dbc, key, d) {
+                    if !exact {
+                        kids.push(dec.f(&format!("DLC≠DBC(定义 {}B / 实际 {}B)", m.dlc, d.len()), Value::None, 0, 0, false, ""));
+                    }
+                    for (sig, v, label) in sigs {
+                        let disp = match &label {
+                            Some(l) => format!("{} = {} ({l})", sig.name, Value::F(v).display()),
+                            None => format!("{} = {}", sig.name, Value::F(v).display()),
+                        };
+                        kids.push(dec.f(&disp, Value::F(v), 0, 0, true, &sig.unit));
+                    }
                 }
             }
             root.push(dec.f_named(&format!("ID {id_str}"), Value::U(id as u64), 0, 0, false, "", kids));
@@ -1497,7 +1708,7 @@ pub fn decode_one(ds: &Dataset, fi: usize) -> Option<Decoded> {
         Decoder::Custom => {
             if let Some(i) = cm.spec_idx {
                 if let Some(spec) = ctx.custom.get(i) {
-                    root = custom::decode(d, spec, &mut strings);
+                    root = custom::decode(d, spec, &mut *dec.strings);
                 }
             }
         }
@@ -1510,7 +1721,8 @@ pub fn decode_one(ds: &Dataset, fi: usize) -> Option<Decoded> {
         }
     }
     shift_fields(&mut root, f.off as i32);
-    Some(Decoded { proto, ok, root })
+    drop(dec); // 释放对 strings 的借用,随后把本帧字符串表随树带走
+    Some(Decoded { proto, ok, root, strings: Some(Arc::new(strings)) })
 }
 
 /// 递归收集自定义 DSL 的 plot 字段(含 bits 子位)为信号点

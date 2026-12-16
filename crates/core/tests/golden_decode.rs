@@ -70,11 +70,14 @@ fn golden_decode_matches_cantools() {
         let cfg = AnalyzeCfg { dbc: Some(db.clone()), ..Default::default() };
         let ds = analyze(vec![sd], &cfg);
         // 只取 CAN 帧(iotprobe 与 gen_golden 的帧序号口径一致:过滤后顺序)
+        // 多帧重组报文是 iotprobe 在原始帧之外额外合成的条目(gen_golden.py 逐原始帧解码,不含重组),
+        // 不参与「原始帧序号」比对 —— 原始帧的逐信号校验范围不变。
+        let synth: std::collections::HashSet<u32> = ds.tp_msgs.iter().map(|m| m.frame).collect();
         let can_frames: Vec<_> = ds
             .frames
             .iter()
             .enumerate()
-            .filter(|(_, f)| matches!(f.proto, Proto::Can | Proto::CanFd))
+            .filter(|(i, f)| !synth.contains(&(*i as u32)) && matches!(f.proto, Proto::Can | Proto::CanFd))
             .collect();
         assert!(
             can_frames.len() >= expected.len(),

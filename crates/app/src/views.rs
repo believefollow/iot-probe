@@ -67,6 +67,30 @@ const COLS: &[(f32, &str, Option<SortKey>)] = &[
     (44.0, "长", Some(SortKey::Len)),
 ];
 
+/// 帧行悬停浮层用:把摘要按参数拆成多行(在每个「参数名 = 」前换行;超过 40 项截断并提示双击看全部)
+fn summary_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut n_line = 0usize;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == ' ' {
+            let rest = &s[i + 1..];
+            let name_len = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+            if name_len > 0 && rest[name_len..].starts_with(" = ") {
+                n_line += 1;
+                if n_line > 40 {
+                    out.push_str("\n…(参数较多,双击该行在「报文详情」窗口里看全部)");
+                    return out;
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn frame_table(
     ui: &mut egui::Ui,
     ds: &Dataset,
@@ -77,13 +101,24 @@ pub fn frame_table(
     sort: &mut (SortKey, bool),
     out_filter: &mut Option<String>,
     out_hover: &mut Option<u32>,
+    out_dbl: &mut Option<u32>,
 ) {
     let text_h = 14.0;
     // 表头(可点击排序)
     let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
+    // 列宽:窄栏(同屏分屏的右侧视图区 / 双视图单栏)压缩「通道」列,给摘要至少留 ~240px
+    let fixed_w: f32 = COLS.iter().map(|c| c.0).sum::<f32>() - COLS[5].0;
+    let mut col_w: Vec<f32> = COLS.iter().map(|c| c.0).collect();
+    let avail_w = ui.available_width();
+    col_w[5] = (avail_w - fixed_w - 240.0).clamp(60.0, COLS[5].0);
+    // 更窄时(双视图单栏 / 右侧视图区)隐藏「向」「协议」两列,摘要才放得下报文 ID 与报文名
+    if avail_w < 780.0 {
+        col_w[3] = 0.0;
+        col_w[4] = 0.0;
+    }
     let mut x = hr.left();
-    for (w, name, key) in COLS {
-        let cr = Rect::from_min_size(Pos2::new(x, hr.top()), Vec2::new(*w, ROW_H));
+    for (i, (_, name, key)) in COLS.iter().enumerate() {
+        let cr = Rect::from_min_size(Pos2::new(x, hr.top()), Vec2::new(col_w[i], ROW_H));
         let resp = ui
             .allocate_rect(cr, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -104,7 +139,7 @@ pub fn frame_table(
                 }
             }
         }
-        x += w;
+        x += col_w[i];
     }
     ui.painter().text(Pos2::new(x + 4.0, hr.center().y), Align2::LEFT_CENTER, "摘要", FontId::proportional(11.5), txt_dim(ui));
     ui.add_space(2.0);
@@ -143,15 +178,19 @@ pub fn frame_table(
                     (ds.channel_label(f.source, f.channel), txt_dim(ui)),
                     (f.len.to_string(), txt_dim(ui)),
                 ];
-                for ((w, _, _), (s, c)) in COLS.iter().zip(cells) {
-                    let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, ROW_H));
+                for (i, (s, c)) in cells.into_iter().enumerate() {
+                    let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(col_w[i], ROW_H));
                     p.with_clip_rect(cr).text(Pos2::new(x + 4.0, r.center().y), Align2::LEFT_CENTER, &s, FontId::monospace(text_h), c);
-                    x += w;
+                    x += col_w[i];
                 }
                 let sr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(r.right() - x, ROW_H));
                 p.with_clip_rect(sr).text(Pos2::new(x + 4.0, r.center().y), Align2::LEFT_CENTER, &f.summary, FontId::monospace(text_h), txt(ui));
                 if resp.clicked() {
                     *out_sel = Some(fi as u32);
+                }
+                if resp.double_clicked() {
+                    // 双击:在「报文详情」窗口里看该帧的全部参数
+                    *out_dbl = Some(fi as u32);
                 }
                 if resp.secondary_clicked() {
                     // 右键:按 ID / 协议快速过滤
@@ -162,6 +201,9 @@ pub fn frame_table(
                     };
                     *out_filter = Some(tok);
                 }
+                // 悬停整行:完整摘要浮层(窄栏里摘要被截断时,不必点开就能看全;每个参数一行)
+                let tip = summary_lines(&f.summary);
+                resp.on_hover_text(tip);
             }
         });
     // 联动滚动定位
@@ -244,7 +286,9 @@ pub fn detail_pane(
                         if dec.root.is_empty() {
                             ui.label(egui::RichText::new("(无字段)").size(11.0).color(txt_dim(ui)));
                         }
-                        toggled = draw_tree(ui, ds, &dec.root, &[], 0, sel_path, fi, active, out_rclick);
+                        // T10:按需解码的树自带字符串表;存储树用 ds.strings
+                        let st = dec.strings.as_deref().unwrap_or(&ds.strings);
+                        toggled = draw_tree(ui, st, &dec.root, &[], 0, sel_path, fi, active, out_rclick);
                     }
                     None => {
                         ui.label(egui::RichText::new("(解码失败)").size(11.0).color(txt_dim(ui)));
@@ -270,14 +314,14 @@ pub fn detail_pane(
 
 #[allow(clippy::too_many_arguments)]
 /// 字段显示名 → 信号裸名(DBC 字段形如 "name = value (label)")
-fn bare_sig_name(disp: &str) -> String {
+pub(crate) fn bare_sig_name(disp: &str) -> String {
     disp.split_once(" = ").map(|(a, _)| a.trim().to_string()).unwrap_or_else(|| disp.trim().to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(
     ui: &mut egui::Ui,
-    ds: &Dataset,
+    st: &iotprobe_core::model::Strings,
     fields: &[Field],
     path: &[usize],
     depth: usize,
@@ -289,8 +333,8 @@ fn draw_tree(
     for (i, fld) in fields.iter().enumerate() {
         let mut p = path.to_vec();
         p.push(i);
-        let name = ds.strings.get(fld.name).to_string();
-        let unit = fld.unit.map(|u| ds.strings.get(u).to_string()).unwrap_or_default();
+        let name = st.get(fld.name).to_string();
+        let unit = fld.unit.map(|u| st.get(u).to_string()).unwrap_or_default();
         let val_s = match &fld.val {
             Value::Hex(b) if b.len() > 16 => format!("{}B [{} …]", b.len(), b.iter().take(8).map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")),
             v => v.display(),
@@ -339,7 +383,7 @@ fn draw_tree(
             *out_rclick = Some(bare.clone());
         }
         if !fld.children.is_empty() {
-            if let Some(t) = draw_tree(ui, ds, &fld.children, &p, depth + 1, sel_path, fi, active, out_rclick) {
+            if let Some(t) = draw_tree(ui, st, &fld.children, &p, depth + 1, sel_path, fi, active, out_rclick) {
                 toggled = Some(t);
             }
         }

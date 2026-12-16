@@ -1,6 +1,6 @@
 [package]
 name = "iotprobe-aimcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "ai-gate: 让 AI 客户端(ZCode/Trae/Cursor/Claude...)通过 MCP 标准协议接入 iot-probe 能力的统一代理层(第一版只读)"
